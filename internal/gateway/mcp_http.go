@@ -117,9 +117,11 @@ func (g *Gateway) MCPHandler() http.Handler {
 					item["annotations"] = map[string]any{
 						"destructiveHint": true,
 					}
-					item["_meta"] = map[string]any{
-						"requireApproval": true,
+					meta := map[string]any{"requireApproval": true}
+					if t.PolicyReason != "" {
+						meta["approvalReason"] = t.PolicyReason
 					}
+					item["_meta"] = meta
 				}
 				wireTools[i] = item
 			}
@@ -171,6 +173,19 @@ func (g *Gateway) MCPHandler() http.Handler {
 		default:
 			writeRPCError(w, http.StatusOK, req.ID, -32601, "method not found: "+req.Method)
 		}
+	})
+}
+
+// ToolsHandler returns an http.Handler serving GET /api/v1/tools for Console visibility.
+func (g *Gateway) ToolsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tools := g.ListTools()
+		if tools == nil {
+			tools = []ToolMetadata{}
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"tools": tools})
 	})
 }
 
