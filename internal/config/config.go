@@ -1,29 +1,44 @@
 package config
 
-import "os"
+import (
+	"os"
+	"time"
+)
+
+const defaultLeaseTTL = 30 * time.Second
 
 // Config holds runtime configuration for keplerd.
 type Config struct {
 	HTTPAddr       string
 	StoreBackend   string // "postgres" | "memory"
 	DatabaseURL    string
+	LeaseTTL       time.Duration
 	SandboxRuntime string // "runc" | "runsc"
 	SandboxImage   string
 	DockerCmd      string // e.g. "docker" (Linux/WSL2) or "wsl -e docker" (Windows -> WSL2)
 	ProxyTargets   string // optional JSON array of gateway.CredentialBinding
+	PolicyFile     string // optional path to YAML/JSON tool governance policy
 	LogLevel       string
 }
 
 // LoadFromEnv loads configuration from environment variables with sensible local defaults.
 func LoadFromEnv() Config {
+	leaseTTL := defaultLeaseTTL
+	if raw := os.Getenv("KEPLER_LEASE_TTL"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			leaseTTL = d
+		}
+	}
 	return Config{
 		HTTPAddr:       envOrDefault("KEPLER_HTTP_ADDR", "127.0.0.1:8080"),
 		StoreBackend:   envOrDefault("KEPLER_STORE", "postgres"),
 		DatabaseURL:    envOrDefault("KEPLER_DATABASE_URL", "postgres://kepler:kepler_dev_password@127.0.0.1:5432/kepler?sslmode=disable"),
+		LeaseTTL:       leaseTTL,
 		SandboxRuntime: envOrDefault("KEPLER_SANDBOX_RUNTIME", "runc"),
 		SandboxImage:   envOrDefault("KEPLER_SANDBOX_IMAGE", "python:3.12-alpine"),
 		DockerCmd:      envOrDefault("KEPLER_DOCKER_CMD", "docker"),
 		ProxyTargets:   os.Getenv("KEPLER_PROXY_TARGETS"),
+		PolicyFile:     os.Getenv("KEPLER_POLICY_FILE"),
 		LogLevel:       envOrDefault("KEPLER_LOG_LEVEL", "info"),
 	}
 }
