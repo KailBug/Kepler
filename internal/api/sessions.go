@@ -15,13 +15,15 @@ import (
 
 // SessionRoutesOptions wires user-facing REST + SSE routes to the Runtime Store & Broadcaster.
 type SessionRoutesOptions struct {
-	Store         runtime.Store
-	Broadcaster   *runtime.Broadcaster
-	OnTaskCreated func()
-	Heartbeat     time.Duration
+	Store            runtime.Store
+	Broadcaster      *runtime.Broadcaster
+	OnTaskCreated    func()
+	Heartbeat        time.Duration
+	WorkerStaleAfter time.Duration
 }
 
 // MountSessionRoutes registers user-facing HTTP + SSE endpoints aligned with @kepler/protocol:
+//   - GET  /api/v1/workers
 //   - GET  /api/sessions
 //   - POST /api/sessions
 //   - GET  /api/sessions/{id}
@@ -39,11 +41,47 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 	if heartbeat <= 0 {
 		heartbeat = 15 * time.Second
 	}
+	staleAfter := opts.WorkerStaleAfter
+	if staleAfter <= 0 {
+		staleAfter = 30 * time.Second
+	}
 	notifyTask := func() {
 		if opts.OnTaskCreated != nil {
 			opts.OnTaskCreated()
 		}
 	}
+
+	mux.HandleFunc("GET /api/v1/workers", func(w http.ResponseWriter, r *http.Request) {
+		workers, err := opts.Store.ListWorkers(r.Context())
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		nowMs := time.Now().UnixMilli()
+		staleMs := staleAfter.Milliseconds()
+		out := make([]wireWorkerInfo, len(workers))
+		for i, wk := range workers {
+			status := "online"
+			if nowMs-wk.LastHeartbeatMs > staleMs {
+				status = "stale"
+			}
+			caps := wk.Capabilities
+			if caps == nil {
+				caps = []string{}
+			}
+			out[i] = wireWorkerInfo{
+				ID:              wk.ID,
+				Runtime:         wk.Runtime,
+				Version:         wk.Version,
+				Capabilities:    caps,
+				ActiveTasks:     wk.ActiveTasks,
+				Status:          status,
+				LastHeartbeatAt: wk.LastHeartbeatMs,
+				CreatedAt:       wk.CreatedAtMs,
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"workers": out})
+	})
 
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) {
 		agentID := r.URL.Query().Get("agentId")
@@ -277,6 +315,17 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 			}
 		}
 	})
+}
+
+type wireWorkerInfo struct {
+	ID              string   `json:"id"`
+	Runtime         string   `json:"runtime"`
+	Version         string   `json:"version"`
+	Capabilities    []string `json:"capabilities"`
+	ActiveTasks     int32    `json:"activeTasks"`
+	Status          string   `json:"status"`
+	LastHeartbeatAt int64    `json:"lastHeartbeatAt"`
+	CreatedAt       int64    `json:"createdAt"`
 }
 
 // wireSessionInfo matches @kepler/protocol SessionInfo plus Kepler runtime fields.
