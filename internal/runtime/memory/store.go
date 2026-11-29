@@ -74,6 +74,30 @@ func (s *Store) HeartbeatWorker(_ context.Context, workerID string, activeTasks 
 	return nil
 }
 
+func (s *Store) ListWorkers(_ context.Context) ([]runtime.WorkerInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]runtime.WorkerInfo, 0, len(s.workers))
+	for _, rec := range s.workers {
+		out = append(out, runtime.WorkerInfo{
+			ID:              rec.reg.WorkerID,
+			Runtime:         rec.reg.Runtime,
+			Version:         rec.reg.Version,
+			Capabilities:    append([]string(nil), rec.reg.Capabilities...),
+			ActiveTasks:     rec.activeTasks,
+			LastHeartbeatMs: rec.heartbeatMs,
+			CreatedAtMs:     rec.createdMs,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].LastHeartbeatMs == out[j].LastHeartbeatMs {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].LastHeartbeatMs > out[j].LastHeartbeatMs
+	})
+	return out, nil
+}
+
 func (s *Store) CreateSession(_ context.Context, agentID string) (runtime.Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
