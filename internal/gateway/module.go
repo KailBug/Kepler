@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/KailBug/Kepler/internal/controlplane"
 	"github.com/KailBug/Kepler/internal/sandbox"
 	"github.com/KailBug/Kepler/internal/sandbox/docker"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -17,13 +18,15 @@ import (
 type ModuleOptions struct {
 	Mux            *http.ServeMux
 	Logger         *slog.Logger
-	PoolProvider   func() *pgxpool.Pool // optional shared PostgreSQL pool (nil -> memory store)
-	Store          Store                // optional explicit Store override
-	Sandbox        sandbox.Provider     // optional SandboxProvider override
-	DockerCmd      string               // e.g. "docker" or "wsl -e docker"
-	SandboxRuntime string               // "runc" | "runsc"
-	SandboxImage   string               // default "python:3.12-alpine"
-	ProxyTargets   string               // optional JSON array of CredentialBinding
+	PoolProvider   func() *pgxpool.Pool      // optional shared PostgreSQL pool (nil -> memory store)
+	Store          Store                     // optional explicit Store override
+	Sandbox        sandbox.Provider          // optional SandboxProvider override
+	Policy         controlplane.PolicyEngine // optional explicit PolicyEngine override
+	PolicyFile     string                    // optional path to YAML/JSON policy file
+	DockerCmd      string                    // e.g. "docker" or "wsl -e docker"
+	SandboxRuntime string                    // "runc" | "runsc"
+	SandboxImage   string                    // default "python:3.12-alpine"
+	ProxyTargets   string                    // optional JSON array of CredentialBinding
 }
 
 // Module adapts Gateway into a lifecycle-managed keplerd module (implements module.Module).
@@ -85,6 +88,18 @@ func (m *Module) Start(ctx context.Context) error {
 	}
 
 	gw := New(store)
+	policy := m.opts.Policy
+	if policy == nil && strings.TrimSpace(m.opts.PolicyFile) != "" {
+		loaded, err := controlplane.LoadPolicyFile(m.opts.PolicyFile)
+		if err != nil {
+			return fmt.Errorf("load gateway policy: %w", err)
+		}
+		policy = loaded
+	}
+	if policy != nil {
+		gw.SetPolicy(policy)
+	}
+
 	if err := gw.Register(NewPythonExecTool(sb, spec)); err != nil {
 		return fmt.Errorf("register python_exec tool: %w", err)
 	}
@@ -113,6 +128,7 @@ func (m *Module) Start(ctx context.Context) error {
 
 	if m.opts.Mux != nil {
 		m.opts.Mux.Handle("/mcp", gw.MCPHandler())
+		m.opts.Mux.Handle("GET /api/v1/tools", gw.ToolsHandler())
 		m.opts.Mux.Handle("GET /api/v1/audit", gw.AuditHandler())
 	}
 
