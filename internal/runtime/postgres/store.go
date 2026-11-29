@@ -74,6 +74,32 @@ func (s *Store) HeartbeatWorker(ctx context.Context, workerID string, activeTask
 	return nil
 }
 
+func (s *Store) ListWorkers(ctx context.Context) ([]runtime.WorkerInfo, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, runtime, version, capabilities, active_tasks, last_heartbeat_ms, created_at_ms
+		FROM workers
+		ORDER BY last_heartbeat_ms DESC, id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []runtime.WorkerInfo
+	for rows.Next() {
+		var (
+			w       runtime.WorkerInfo
+			rawCaps []byte
+		)
+		if err := rows.Scan(&w.ID, &w.Runtime, &w.Version, &rawCaps, &w.ActiveTasks, &w.LastHeartbeatMs, &w.CreatedAtMs); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(rawCaps, &w.Capabilities)
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) CreateSession(ctx context.Context, agentID string) (runtime.Session, error) {
 	now := s.nowMs()
 	sess := runtime.Session{
