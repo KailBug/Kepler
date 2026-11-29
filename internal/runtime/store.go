@@ -88,6 +88,17 @@ type WorkerRegistration struct {
 	Capabilities []string
 }
 
+// WorkerInfo is a snapshot of a registered worker for Console visibility.
+type WorkerInfo struct {
+	ID              string   `json:"id"`
+	Runtime         string   `json:"runtime"`
+	Version         string   `json:"version"`
+	Capabilities    []string `json:"capabilities"`
+	ActiveTasks     int32    `json:"activeTasks"`
+	LastHeartbeatMs int64    `json:"lastHeartbeatMs"`
+	CreatedAtMs     int64    `json:"createdAtMs"`
+}
+
 // EventStore is the minimal event-sourcing persistence interface.
 type EventStore interface {
 	AppendEvents(ctx context.Context, sessionID, leaseID string, epoch int64, events []Event) (lastSeq int64, err error)
@@ -101,6 +112,7 @@ type Store interface {
 	// Worker lifecycle & task scheduling
 	RegisterWorker(ctx context.Context, reg WorkerRegistration) error
 	HeartbeatWorker(ctx context.Context, workerID string, activeTasks int32) error
+	ListWorkers(ctx context.Context) ([]WorkerInfo, error)
 	AcquireTask(ctx context.Context, workerID string, leaseTTL time.Duration) (*AcquiredTask, error)
 	RenewLease(ctx context.Context, taskID, leaseID string, epoch int64, leaseTTL time.Duration) (Lease, error)
 	CompleteTask(ctx context.Context, taskID, leaseID string, epoch int64) error
