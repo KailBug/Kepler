@@ -63,6 +63,7 @@ func (m *runtimeModule) Start(ctx context.Context) error {
 
 	m.broadcaster = runtime.NewBroadcaster()
 	m.worker = runtime.NewWorkerService(m.store, runtime.WorkerServiceOptions{
+		LeaseTTL:    m.cfg.LeaseTTL,
 		Broadcaster: m.broadcaster,
 	})
 	m.sessions = runtime.NewSessionService(m.store, runtime.SessionServiceOptions{
@@ -73,9 +74,10 @@ func (m *runtimeModule) Start(ctx context.Context) error {
 	keplerv1connect.RegisterWorkerServiceHandler(m.srv.Connect(), m.worker)
 	keplerv1connect.RegisterSessionServiceHandler(m.srv.Connect(), m.sessions)
 	api.MountSessionRoutes(m.srv.Mux(), api.SessionRoutesOptions{
-		Store:         m.store,
-		Broadcaster:   m.broadcaster,
-		OnTaskCreated: m.worker.NotifyNewTask,
+		Store:            m.store,
+		Broadcaster:      m.broadcaster,
+		OnTaskCreated:    m.worker.NotifyNewTask,
+		WorkerStaleAfter: max(30*time.Second, m.cfg.LeaseTTL),
 	})
 	return nil
 }
@@ -95,6 +97,7 @@ func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api
 		Mux:            srv.Mux(),
 		Logger:         logger,
 		PoolProvider:   rt.Pool,
+		PolicyFile:     cfg.PolicyFile,
 		DockerCmd:      cfg.DockerCmd,
 		SandboxRuntime: cfg.SandboxRuntime,
 		SandboxImage:   cfg.SandboxImage,
