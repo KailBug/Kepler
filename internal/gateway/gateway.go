@@ -8,17 +8,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/KailBug/Kepler/internal/controlplane"
 	"github.com/google/uuid"
 )
 
 const maxAuditPreviewBytes = 1024
 
-// Gateway coordinates tool registration, secret redaction, idempotency, and audit logging.
+// Gateway coordinates tool registration, policy enforcement, secret redaction, idempotency, and audit logging.
 type Gateway struct {
 	store   Store
 	mu      sync.RWMutex
 	tools   map[string]Tool
 	secrets []string
+	policy  controlplane.PolicyEngine
 }
 
 func New(store Store) *Gateway {
@@ -29,6 +31,23 @@ func New(store Store) *Gateway {
 		store: store,
 		tools: make(map[string]Tool),
 	}
+}
+
+// SetPolicy attaches a declarative PolicyEngine used during tools/list and tools/call.
+func (g *Gateway) SetPolicy(engine controlplane.PolicyEngine) {
+	g.mu.Lock()
+	g.policy = engine
+	g.mu.Unlock()
+}
+
+func (g *Gateway) evaluatePolicy(toolName string) controlplane.ToolDecision {
+	g.mu.RLock()
+	p := g.policy
+	g.mu.RUnlock()
+	if p == nil {
+		return controlplane.ToolDecision{Effect: controlplane.EffectAllow}
+	}
+	return p.EvaluateTool(toolName)
 }
 
 // AddSecret registers a secret value that will be scrubbed from all tool outputs and audit logs.
@@ -67,14 +86,29 @@ func (g *Gateway) Register(tool Tool) error {
 	return nil
 }
 
-// ListTools returns registered tool metadata sorted alphabetically by name.
+// ListTools returns registered tool metadata sorted alphabetically by name,
+// enriched with the active governance policy decision.
 func (g *Gateway) ListTools() []ToolMetadata {
 	g.mu.RLock()
-	defer g.mu.RUnlock()
+	policy := g.policy
 	out := make([]ToolMetadata, 0, len(g.tools))
 	for _, t := range g.tools {
-		out = append(out, t.Metadata)
+		meta := t.Metadata
+		if policy != nil {
+			dec := policy.EvaluateTool(meta.Name)
+			meta.PolicyEffect = dec.Effect
+			meta.PolicyReason = dec.Reason
+			if dec.Effect == controlplane.EffectRequireApproval {
+				meta.RequireApproval = true
+			}
+		} else if meta.RequireApproval {
+			meta.PolicyEffect = controlplane.EffectRequireApproval
+		} else {
+			meta.PolicyEffect = controlplane.EffectAllow
+		}
+		out = append(out, meta)
 	}
+	g.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
@@ -102,6 +136,28 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 	redactedArgs := json.RawMessage(Redact(string(args), secrets))
 	if !json.Valid(redactedArgs) {
 		redactedArgs = json.RawMessage(`{}`)
+	}
+
+	// 0. Declarative policy gate (deny blocks execution before side effects & records denied audit)
+	if dec := g.evaluatePolicy(toolName); dec.Effect == controlplane.EffectDeny {
+		reason := dec.Reason
+		if reason == "" {
+			reason = "tool call denied by governance policy"
+		}
+		_ = g.store.RecordAudit(context.WithoutCancel(ctx), AuditEntry{
+			ID:             uuid.NewString(),
+			SessionID:      call.SessionID,
+			TurnID:         call.TurnID,
+			ToolCallID:     call.ToolCallID,
+			IdempotencyKey: call.IdempotencyKey,
+			ToolName:       toolName,
+			Arguments:      redactedArgs,
+			Status:         "denied",
+			Error:          truncatePreview(reason),
+			DurationMs:     time.Since(start).Milliseconds(),
+			CreatedAtMs:    time.Now().UnixMilli(),
+		})
+		return CallResult{Content: "策略拦截：" + reason, IsError: true}, nil
 	}
 
 	// 1. Idempotency check & reservation
