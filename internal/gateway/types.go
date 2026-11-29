@@ -19,6 +19,8 @@ type ToolMetadata struct {
 	Description     string          `json:"description"`
 	InputSchema     json.RawMessage `json:"inputSchema"`
 	RequireApproval bool            `json:"requireApproval,omitempty"`
+	PolicyEffect    string          `json:"policyEffect,omitempty"`
+	PolicyReason    string          `json:"policyReason,omitempty"`
 }
 
 // CallContext carries governance, tracing, and idempotency context into tool handlers.
