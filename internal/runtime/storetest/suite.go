@@ -64,6 +64,10 @@ func Run(t *testing.T, newStore Factory) {
 		if err := store.HeartbeatWorker(ctx, "worker-a", 1); err != nil {
 			t.Fatalf("HeartbeatWorker: %v", err)
 		}
+		workers, err := store.ListWorkers(ctx)
+		if err != nil || len(workers) != 1 || workers[0].ID != "worker-a" || workers[0].ActiveTasks != 1 {
+			t.Fatalf("ListWorkers: workers=%+v err=%v", workers, err)
+		}
 
 		sess, err := store.CreateSession(ctx, "agent-1")
 		if err != nil {
