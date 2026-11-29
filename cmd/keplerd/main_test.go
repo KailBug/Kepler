@@ -8,10 +8,16 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	connect "connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
+	keplerv1 "github.com/KailBug/Kepler/gen/go/kepler/v1"
+	"github.com/KailBug/Kepler/gen/go/kepler/v1/keplerv1connect"
 	"github.com/KailBug/Kepler/internal/config"
 )
 
@@ -31,6 +37,21 @@ func TestKeplerdAssemblesRuntimeGatewayAndAPI(t *testing.T) {
 		"requireApproval": true,
 	}})
 
+	policyPath := filepath.Join(t.TempDir(), "policy.yaml")
+	policyYAML := `
+default_effect: allow
+tools:
+  python_exec:
+    effect: deny
+    reason: "仅测试策略拒绝"
+  http_proxy:
+    effect: require_approval
+    reason: "外部凭证代理需审批"
+`
+	if err := os.WriteFile(policyPath, []byte(policyYAML), 0o644); err != nil {
+		t.Fatalf("write policy.yaml: %v", err)
+	}
+
 	cfg := config.Config{
 		HTTPAddr:       "127.0.0.1:0",
 		StoreBackend:   "memory",
@@ -38,6 +59,7 @@ func TestKeplerdAssemblesRuntimeGatewayAndAPI(t *testing.T) {
 		SandboxImage:   "python:3.12-alpine",
 		DockerCmd:      "docker",
 		ProxyTargets:   string(targets),
+		PolicyFile:     policyPath,
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	reg, srv, err := buildServer(cfg, logger)
@@ -126,5 +148,47 @@ func TestKeplerdAssemblesRuntimeGatewayAndAPI(t *testing.T) {
 	resp.Body.Close()
 	if !strings.Contains(string(rawAudit), `"toolName":"http_proxy"`) || strings.Contains(string(rawAudit), secret) {
 		t.Fatalf("unexpected audit response: %s", rawAudit)
+	}
+
+	// 5. GET /api/v1/tools exposes policy effects, and policy-denied tool is blocked + audited as denied
+	resp, err = http.Get(baseURL + "/api/v1/tools")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/tools: resp=%v err=%v", resp, err)
+	}
+	rawTools, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(rawTools), `"policyEffect":"deny"`) || !strings.Contains(string(rawTools), `"policyEffect":"require_approval"`) {
+		t.Fatalf("unexpected /api/v1/tools response: %s", rawTools)
+	}
+
+	denyReq := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"python_exec","arguments":{"code":"print(1)"}}}`
+	resp, err = http.Post(baseURL+"/mcp", "application/json", strings.NewReader(denyReq))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp denied tool: resp=%v err=%v", resp, err)
+	}
+	rawDeny, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(rawDeny), `"isError":true`) || !strings.Contains(string(rawDeny), "仅测试策略拒绝") {
+		t.Fatalf("expected policy denial response, got %s", rawDeny)
+	}
+
+	// 6. Register a worker via Connect-RPC and verify GET /api/v1/workers shows it online
+	workerClient := keplerv1connect.NewWorkerServiceClient(connect.NewClient(connecthttp.NewTransport(http.DefaultClient, baseURL)))
+	if _, err := workerClient.RegisterWorker(context.Background(), &keplerv1.RegisterWorkerRequest{
+		WorkerId:     "console-worker-1",
+		Runtime:      "kepler-harness-ts",
+		Version:      "0.1.0",
+		Capabilities: []string{"default"},
+	}); err != nil {
+		t.Fatalf("RegisterWorker: %v", err)
+	}
+	resp, err = http.Get(baseURL + "/api/v1/workers")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/workers: resp=%v err=%v", resp, err)
+	}
+	rawWorkers, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(rawWorkers), `"id":"console-worker-1"`) || !strings.Contains(string(rawWorkers), `"status":"online"`) {
+		t.Fatalf("unexpected /api/v1/workers response: %s", rawWorkers)
 	}
 }
