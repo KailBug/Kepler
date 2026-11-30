@@ -99,6 +99,9 @@ func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api
 	})
 	srv := api.NewServer(cfg.HTTPAddr, reg.Names, logger)
 	srv.SetJaegerUIURL(cfg.JaegerUIURL)
+	if cfg.WebDistDir != "" {
+		api.MountConsoleStatic(srv.Mux(), cfg.WebDistDir)
+	}
 	rt := &runtimeModule{cfg: cfg, srv: srv, logger: logger}
 	gw := gateway.NewModule(gateway.ModuleOptions{
 		Mux:            srv.Mux(),
