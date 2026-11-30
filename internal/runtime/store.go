@@ -37,6 +37,7 @@ type Session struct {
 	LastSeq        int64  `json:"lastSeq"`
 	ActiveWorkerID string `json:"activeWorkerId"`
 	LeaseEpoch     int64  `json:"leaseEpoch"`
+	LastTraceID    string `json:"traceId,omitempty"`
 	CreatedAtMs    int64  `json:"createdAtMs"`
 	UpdatedAtMs    int64  `json:"updatedAtMs"`
 }
