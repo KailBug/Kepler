@@ -18,12 +18,17 @@ import (
 type Server struct {
 	addr        string
 	moduleNames func() []string
+	jaegerUIURL string
 	logger      *slog.Logger
 	mux         *http.ServeMux
 	connect     *connect.Server
 	mountOnce   sync.Once
 	httpServer  *http.Server
 	listener    net.Listener
+}
+
+func (s *Server) SetJaegerUIURL(url string) {
+	s.jaegerUIURL = url
 }
 
 func NewServer(addr string, moduleNames func() []string, logger *slog.Logger) *Server {
@@ -100,11 +105,15 @@ func (s *Server) registerBaseRoutes() {
 		if s.moduleNames != nil {
 			modules = s.moduleNames()
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		payload := map[string]any{
 			"service": "keplerd",
 			"status":  "running",
 			"modules": modules,
-		})
+		}
+		if s.jaegerUIURL != "" {
+			payload["jaegerUiUrl"] = s.jaegerUIURL
+		}
+		writeJSON(w, http.StatusOK, payload)
 	})
 }
 
