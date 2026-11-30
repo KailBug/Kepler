@@ -1,6 +1,7 @@
 # Kepler 本地开发依赖编排（按需启用 profile）
-#   核心依赖：docker compose --profile core up -d
-#   可观测性：docker compose --profile core --profile observability up -d
+#   核心存储（PostgreSQL）：docker compose --profile core up -d
+#   完整演示（PostgreSQL + Jaeger）：docker compose --profile core --profile observability up -d
+#   可选缓存（Redis，Month-2）：docker compose --profile core --profile cache up -d
 
 services:
   postgres:
@@ -22,9 +23,9 @@ services:
 
   redis:
     image: redis:7-alpine
-    profiles: ["core"]
+    profiles: ["cache"]
     ports:
-      - "6379:6379"
+      - "${KEPLER_REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -38,8 +39,8 @@ services:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
       - "16686:16686" # Jaeger UI
-      - "4317:4317"   # OTLP gRPC
-      - "4318:4318"   # OTLP HTTP
+      - "4318:4318"   # OTLP HTTP（keplerd 与 Harness Worker 默认导出端口）
+      # - "4317:4317" # OTLP gRPC（按需开启）
 
 volumes:
   kepler_pg_data:
