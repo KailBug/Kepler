@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/KailBug/Kepler/internal/runtime"
+	"github.com/KailBug/Kepler/internal/telemetry"
 	"github.com/google/uuid"
 )
 
@@ -161,7 +162,7 @@ func (s *Store) ListEvents(_ context.Context, sessionID string, sinceSeq int64) 
 	return out, nil
 }
 
-func (s *Store) SubmitUserMessage(_ context.Context, sessionID, text string) (string, runtime.Event, runtime.Task, error) {
+func (s *Store) SubmitUserMessage(ctx context.Context, sessionID, text string) (string, runtime.Event, runtime.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess, ok := s.sessions[sessionID]
@@ -174,6 +175,10 @@ func (s *Store) SubmitUserMessage(_ context.Context, sessionID, text string) (st
 
 	now := s.nowMs()
 	turnID := uuid.NewString()
+	traceparent := telemetry.InjectTraceparent(ctx)
+	if tid := telemetry.TraceIDFromTraceparent(traceparent); tid != "" {
+		sess.LastTraceID = tid
+	}
 	payload, _ := json.Marshal(map[string]string{"text": text})
 	sess.LastSeq++
 	ev := runtime.Event{
@@ -203,6 +208,7 @@ func (s *Store) SubmitUserMessage(_ context.Context, sessionID, text string) (st
 		TurnID:      turnID,
 		AgentID:     sess.AgentID,
 		Status:      runtime.TaskStatusPending,
+		Traceparent: traceparent,
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
 	}
@@ -211,7 +217,7 @@ func (s *Store) SubmitUserMessage(_ context.Context, sessionID, text string) (st
 	return turnID, ev, *task, nil
 }
 
-func (s *Store) ResolveApproval(_ context.Context, sessionID, toolCallID string, approved bool, reason string) (runtime.Event, runtime.Task, error) {
+func (s *Store) ResolveApproval(ctx context.Context, sessionID, toolCallID string, approved bool, reason string) (runtime.Event, runtime.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess, ok := s.sessions[sessionID]
@@ -231,6 +237,10 @@ func (s *Store) ResolveApproval(_ context.Context, sessionID, toolCallID string,
 	}
 
 	now := s.nowMs()
+	traceparent := telemetry.InjectTraceparent(ctx)
+	if tid := telemetry.TraceIDFromTraceparent(traceparent); tid != "" {
+		sess.LastTraceID = tid
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"toolCallId": toolCallID,
 		"approved":   approved,
@@ -256,6 +266,7 @@ func (s *Store) ResolveApproval(_ context.Context, sessionID, toolCallID string,
 		TurnID:      turnID,
 		AgentID:     sess.AgentID,
 		Status:      runtime.TaskStatusPending,
+		Traceparent: traceparent,
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
 	}
