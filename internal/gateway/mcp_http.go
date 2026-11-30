@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/KailBug/Kepler/internal/telemetry"
 	"github.com/google/uuid"
 )
 
@@ -136,6 +137,7 @@ func (g *Gateway) MCPHandler() http.Handler {
 					SessionID      string `json:"sessionId"`
 					TurnID         string `json:"turnId"`
 					ToolCallID     string `json:"toolCallId"`
+					Traceparent    string `json:"traceparent"`
 				} `json:"_meta"`
 			}
 			if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
@@ -150,7 +152,13 @@ func (g *Gateway) MCPHandler() http.Handler {
 				ToolCallID:     firstNonEmpty(r.Header.Get("X-Kepler-Tool-Call-Id"), params.Meta.ToolCallID),
 			}
 
-			res, err := g.CallTool(r.Context(), params.Name, callCtx, params.Arguments)
+			// Propagate W3C trace context from JSON-RPC _meta.traceparent (preferred per-call) or HTTP header.
+			reqCtx := telemetry.ExtractHTTPHeaders(r.Context(), r.Header)
+			if params.Meta.Traceparent != "" {
+				reqCtx = telemetry.ExtractTraceparent(reqCtx, params.Meta.Traceparent)
+			}
+
+			res, err := g.CallTool(reqCtx, params.Name, callCtx, params.Arguments)
 			if err != nil {
 				switch {
 				case errors.Is(err, ErrToolNotFound):
