@@ -17,6 +17,7 @@ import (
 	"github.com/KailBug/Kepler/internal/runtime"
 	"github.com/KailBug/Kepler/internal/runtime/memory"
 	"github.com/KailBug/Kepler/internal/runtime/postgres"
+	"github.com/KailBug/Kepler/internal/telemetry"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -91,7 +92,13 @@ func (m *runtimeModule) Stop(_ context.Context) error {
 
 func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api.Server, error) {
 	reg := module.NewRegistry()
+	tel := telemetry.NewModule(telemetry.Options{
+		ServiceName:  "keplerd",
+		OTLPEndpoint: cfg.OTLPEndpoint,
+		Logger:       logger,
+	})
 	srv := api.NewServer(cfg.HTTPAddr, reg.Names, logger)
+	srv.SetJaegerUIURL(cfg.JaegerUIURL)
 	rt := &runtimeModule{cfg: cfg, srv: srv, logger: logger}
 	gw := gateway.NewModule(gateway.ModuleOptions{
 		Mux:            srv.Mux(),
@@ -104,7 +111,7 @@ func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api
 		ProxyTargets:   cfg.ProxyTargets,
 	})
 
-	for _, mod := range []module.Module{rt, gw, srv} {
+	for _, mod := range []module.Module{tel, rt, gw, srv} {
 		if err := reg.Register(mod); err != nil {
 			return nil, nil, fmt.Errorf("register module %q: %w", mod.Name(), err)
 		}
