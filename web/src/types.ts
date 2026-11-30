@@ -1,0 +1,82 @@
+// Kepler 控制台前端协议类型：与 Harness @kepler/protocol 事件模型同源，
+// 并叠加 Kepler 专属的运行态字段（agentId / activeWorkerId / leaseEpoch / traceId / workers / tools / audit）。
+
+export type SessionStatus = 'idle' | 'running' | 'waiting_approval'
+export type TurnStatus = 'completed' | 'max-steps' | 'suspended' | 'failed' | 'cancelled'
+
+export interface ToolCall {
+    id: string
+    name: string
+    arguments: string
+}
+
+export type SessionEventPayload =
+    | { type: 'user'; text: string }
+    | { type: 'assistant'; text: string; toolCalls?: ToolCall[] }
+    | { type: 'tool-result'; toolCallId: string; name: string; content: string; isError?: boolean }
+    | { type: 'approval-requested'; toolCallId: string; name: string; arguments: string; reason?: string }
+    | { type: 'approval-resolved'; toolCallId: string; approved: boolean; reason?: string }
+    | { type: 'turn-ended'; status: TurnStatus; error?: string }
+
+export type SessionEvent = SessionEventPayload & {
+    id: string
+    seq: number
+    sessionId: string
+    turnId: string
+    ts: number
+}
+
+export interface SessionInfo {
+    id: string
+    agentId?: string
+    title: string
+    status: SessionStatus
+    createdAt: number
+    updatedAt: number
+    lastSeq: number
+    activeWorkerId?: string
+    leaseEpoch?: number
+    traceId?: string
+}
+
+export interface WorkerInfo {
+    id: string
+    runtime: string
+    version: string
+    capabilities: string[]
+    activeTasks: number
+    status: 'online' | 'stale'
+    lastHeartbeatAt: number
+    createdAt: number
+}
+
+export interface GatewayToolInfo {
+    name: string
+    description: string
+    inputSchema: Record<string, unknown>
+    requireApproval?: boolean
+    policyEffect?: 'allow' | 'require_approval' | 'deny'
+    policyReason?: string
+}
+
+export interface AuditEntry {
+    id: string
+    sessionId?: string
+    turnId?: string
+    toolCallId?: string
+    idempotencyKey?: string
+    toolName: string
+    arguments: unknown
+    status: 'ok' | 'error' | 'cached' | 'denied'
+    outputPreview?: string
+    error?: string
+    durationMs: number
+    createdAtMs: number
+}
+
+export interface SystemStatus {
+    service: string
+    status: string
+    modules: string[]
+    jaegerUiUrl?: string
+}
