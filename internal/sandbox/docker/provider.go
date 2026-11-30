@@ -17,7 +17,10 @@ import (
 	"time"
 
 	"github.com/KailBug/Kepler/internal/sandbox"
+	"github.com/KailBug/Kepler/internal/telemetry"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 const (
@@ -130,6 +133,13 @@ func (p *Provider) Exec(ctx context.Context, lease sandbox.Lease, req sandbox.Ex
 		return sandbox.ExecResult{}, errors.New("sandbox exec command is required")
 	}
 
+	ctx, span := telemetry.Tracer("kepler.sandbox").Start(ctx, "kepler.sandbox.exec")
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("kepler.sandbox.id", lease.ID),
+		attribute.String("kepler.sandbox.runtime", lease.Runtime),
+	)
+
 	timeout := req.Timeout
 	if timeout <= 0 {
 		timeout = p.defaultTimeout
@@ -156,11 +166,19 @@ func (p *Provider) Exec(ctx context.Context, lease sandbox.Lease, req sandbox.Ex
 		Truncated: stdout.truncated || stderr.truncated,
 		Duration:  duration,
 	}
+	span.SetAttributes(
+		attribute.Int("kepler.sandbox.exit_code", res.ExitCode),
+		attribute.Bool("kepler.sandbox.truncated", res.Truncated),
+		attribute.Int64("kepler.sandbox.duration_ms", duration.Milliseconds()),
+	)
 	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 		res.ExitCode = -1
+		span.SetStatus(codes.Error, sandbox.ErrTimeout.Error())
 		return res, sandbox.ErrTimeout
 	}
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return res, fmt.Errorf("docker exec: %w", err)
 	}
 	return res, nil
