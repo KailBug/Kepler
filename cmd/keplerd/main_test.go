@@ -52,6 +52,11 @@ tools:
 		t.Fatalf("write policy.yaml: %v", err)
 	}
 
+	webDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<!doctype html><title>Kepler Control Plane</title>"), 0o644); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+
 	cfg := config.Config{
 		HTTPAddr:       "127.0.0.1:0",
 		StoreBackend:   "memory",
@@ -60,6 +65,7 @@ tools:
 		DockerCmd:      "docker",
 		ProxyTargets:   string(targets),
 		PolicyFile:     policyPath,
+		WebDistDir:     webDir,
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	reg, srv, err := buildServer(cfg, logger)
@@ -226,4 +232,20 @@ tools:
 	if err != nil || acq.GetTask() == nil || !strings.Contains(acq.GetTask().GetTraceparent(), msgBody.TraceID) {
 		t.Fatalf("expected task traceparent containing %s, got task=%+v err=%v", msgBody.TraceID, acq.GetTask(), err)
 	}
+
+	// 8. Console SPA static hosting serves index.html at / and 404 for unknown /api/*
+	uiResp, err := http.Get(baseURL + "/")
+	if err != nil || uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /: resp=%v err=%v", uiResp, err)
+	}
+	rawUI, _ := io.ReadAll(uiResp.Body)
+	uiResp.Body.Close()
+	if !strings.Contains(string(rawUI), "Kepler Control Plane") {
+		t.Fatalf("expected Console index.html at /, got %s", rawUI)
+	}
+	notFoundResp, err := http.Get(baseURL + "/api/does-not-exist")
+	if err != nil || notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /api/does-not-exist: resp=%v err=%v", notFoundResp, err)
+	}
+	notFoundResp.Body.Close()
 }
