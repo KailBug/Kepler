@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/KailBug/Kepler/internal/runtime"
+	"github.com/KailBug/Kepler/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // SessionRoutesOptions wires user-facing REST + SSE routes to the Runtime Store & Broadcaster.
@@ -152,14 +155,26 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 			writeError(w, http.StatusBadRequest, "bad_request", "text must be a non-empty string")
 			return
 		}
-		turnID, _, _, err := opts.Store.SubmitUserMessage(r.Context(), id, req.Text)
+		ctx := telemetry.ExtractHTTPHeaders(r.Context(), r.Header)
+		ctx, span := telemetry.Tracer("kepler.api").Start(ctx, "kepler.session.send_message")
+		defer span.End()
+		span.SetAttributes(attribute.String("kepler.session_id", id))
+
+		turnID, _, task, err := opts.Store.SubmitUserMessage(ctx, id, req.Text)
 		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			writeStoreError(w, err)
 			return
 		}
+		span.SetAttributes(attribute.String("kepler.turn_id", turnID))
 		bc.Notify(id)
 		notifyTask()
-		writeJSON(w, http.StatusAccepted, map[string]string{"turnId": turnID})
+		resp := map[string]string{"turnId": turnID}
+		if tid := telemetry.TraceIDFromTraceparent(task.Traceparent); tid != "" {
+			resp["traceId"] = tid
+		}
+		writeJSON(w, http.StatusAccepted, resp)
 	})
 
 	mux.HandleFunc("POST /api/sessions/{id}/approvals/{toolCallId}", func(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +192,18 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 			writeError(w, http.StatusBadRequest, "bad_request", "approved must be a boolean")
 			return
 		}
-		if _, _, err := opts.Store.ResolveApproval(r.Context(), id, toolCallID, *req.Approved, req.Reason); err != nil {
+		ctx := telemetry.ExtractHTTPHeaders(r.Context(), r.Header)
+		ctx, span := telemetry.Tracer("kepler.api").Start(ctx, "kepler.session.resolve_approval")
+		defer span.End()
+		span.SetAttributes(
+			attribute.String("kepler.session_id", id),
+			attribute.String("kepler.tool_call_id", toolCallID),
+			attribute.Bool("kepler.approval.approved", *req.Approved),
+		)
+
+		if _, _, err := opts.Store.ResolveApproval(ctx, id, toolCallID, *req.Approved, req.Reason); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			writeStoreError(w, err)
 			return
 		}
@@ -339,6 +365,7 @@ type wireSessionInfo struct {
 	LastSeq        int64  `json:"lastSeq"`
 	ActiveWorkerID string `json:"activeWorkerId,omitempty"`
 	LeaseEpoch     int64  `json:"leaseEpoch,omitempty"`
+	TraceID        string `json:"traceId,omitempty"`
 }
 
 func toWireSession(s runtime.Session) wireSessionInfo {
@@ -352,6 +379,7 @@ func toWireSession(s runtime.Session) wireSessionInfo {
 		LastSeq:        s.LastSeq,
 		ActiveWorkerID: s.ActiveWorkerID,
 		LeaseEpoch:     s.LeaseEpoch,
+		TraceID:        s.LastTraceID,
 	}
 }
 
