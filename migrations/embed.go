@@ -12,7 +12,12 @@ var InitSQL string
 //go:embed 002_gateway.sql
 var GatewaySQL string
 
+// TraceSQL adds session-level trace correlation metadata.
+//
+//go:embed 003_trace.sql
+var TraceSQL string
+
 // All returns all embedded SQL migrations in execution order.
 func All() []string {
-	return []string{InitSQL, GatewaySQL}
+	return []string{InitSQL, GatewaySQL, TraceSQL}
 }
