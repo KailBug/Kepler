@@ -9,7 +9,10 @@ import (
 	"time"
 
 	"github.com/KailBug/Kepler/internal/controlplane"
+	"github.com/KailBug/Kepler/internal/telemetry"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 const maxAuditPreviewBytes = 1024
@@ -120,6 +123,16 @@ func (g *Gateway) ListAuditLogs(ctx context.Context, filter AuditFilter) ([]Audi
 
 // CallTool executes a registered tool with idempotency protection, secret redaction, and audit logging.
 func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContext, args json.RawMessage) (CallResult, error) {
+	ctx, span := telemetry.Tracer("kepler.gateway").Start(ctx, "kepler.gateway.tool_call")
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("gen_ai.tool.name", toolName),
+		attribute.String("kepler.session_id", call.SessionID),
+		attribute.String("kepler.turn_id", call.TurnID),
+		attribute.String("kepler.tool_call_id", call.ToolCallID),
+		attribute.String("kepler.idempotency_key", call.IdempotencyKey),
+	)
+
 	start := time.Now()
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
@@ -129,7 +142,10 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 	tool, ok := g.tools[toolName]
 	g.mu.RUnlock()
 	if !ok {
-		return CallResult{}, fmt.Errorf("%w: %s", ErrToolNotFound, toolName)
+		err := fmt.Errorf("%w: %s", ErrToolNotFound, toolName)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return CallResult{}, err
 	}
 
 	secrets := g.snapshotSecrets()
@@ -144,6 +160,8 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 		if reason == "" {
 			reason = "tool call denied by governance policy"
 		}
+		span.SetAttributes(attribute.String("kepler.tool.status", "denied"))
+		span.SetStatus(codes.Error, reason)
 		_ = g.store.RecordAudit(context.WithoutCancel(ctx), AuditEntry{
 			ID:             uuid.NewString(),
 			SessionID:      call.SessionID,
@@ -164,11 +182,14 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 	if call.IdempotencyKey != "" {
 		cached, acquired, err := g.store.BeginIdempotency(ctx, call.IdempotencyKey, toolName, call.SessionID, call.TurnID)
 		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			return CallResult{}, err
 		}
 		if !acquired && cached != nil {
 			res := *cached
 			res.Content = Redact(res.Content, secrets)
+			span.SetAttributes(attribute.String("kepler.tool.status", "cached"), attribute.Bool("kepler.idempotency.hit", true))
 			_ = g.store.RecordAudit(ctx, AuditEntry{
 				ID:             uuid.NewString(),
 				SessionID:      call.SessionID,
@@ -195,6 +216,9 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 			_ = g.store.AbortIdempotency(context.WithoutCancel(ctx), call.IdempotencyKey)
 		}
 		errMsg := Redact(execErr.Error(), secrets)
+		span.SetAttributes(attribute.String("kepler.tool.status", "error"))
+		span.RecordError(execErr)
+		span.SetStatus(codes.Error, errMsg)
 		_ = g.store.RecordAudit(context.WithoutCancel(ctx), AuditEntry{
 			ID:             uuid.NewString(),
 			SessionID:      call.SessionID,
@@ -220,7 +244,9 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 	status := "ok"
 	if res.IsError {
 		status = "error"
+		span.SetStatus(codes.Error, "tool returned isError=true")
 	}
+	span.SetAttributes(attribute.String("kepler.tool.status", status))
 	_ = g.store.RecordAudit(context.WithoutCancel(ctx), AuditEntry{
 		ID:             uuid.NewString(),
 		SessionID:      call.SessionID,
