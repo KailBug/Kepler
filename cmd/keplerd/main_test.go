@@ -87,8 +87,8 @@ tools:
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&statusBody)
 	resp.Body.Close()
-	if !slices.Equal(statusBody.Modules, []string{"runtime", "gateway", "api"}) {
-		t.Fatalf("modules = %v, want [runtime gateway api]", statusBody.Modules)
+	if !slices.Equal(statusBody.Modules, []string{"telemetry", "runtime", "gateway", "api"}) {
+		t.Fatalf("modules = %v, want [telemetry runtime gateway api]", statusBody.Modules)
 	}
 
 	// 2. POST /mcp tools/list exposes both python_exec and http_proxy
@@ -190,5 +190,40 @@ tools:
 	resp.Body.Close()
 	if !strings.Contains(string(rawWorkers), `"id":"console-worker-1"`) || !strings.Contains(string(rawWorkers), `"status":"online"`) {
 		t.Fatalf("unexpected /api/v1/workers response: %s", rawWorkers)
+	}
+
+	// 7. Create a session, send a message, and verify traceparent propagates into AcquireTask & session traceId
+	createResp, err := http.Post(baseURL+"/api/sessions", "application/json", strings.NewReader(`{"agentId":"trace-agent"}`))
+	if err != nil || createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions: resp=%v err=%v", createResp, err)
+	}
+	var created struct {
+		Session struct {
+			ID string `json:"id"`
+		} `json:"session"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&created)
+	createResp.Body.Close()
+
+	msgResp, err := http.Post(baseURL+"/api/sessions/"+created.Session.ID+"/messages", "application/json", strings.NewReader(`{"text":"trace me"}`))
+	if err != nil || msgResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST messages: resp=%v err=%v", msgResp, err)
+	}
+	var msgBody struct {
+		TurnID  string `json:"turnId"`
+		TraceID string `json:"traceId"`
+	}
+	_ = json.NewDecoder(msgResp.Body).Decode(&msgBody)
+	msgResp.Body.Close()
+	if len(msgBody.TraceID) != 32 {
+		t.Fatalf("expected 32-hex traceId from SendMessage, got %+v", msgBody)
+	}
+
+	acq, err := workerClient.AcquireTask(context.Background(), &keplerv1.AcquireTaskRequest{
+		WorkerId:      "console-worker-1",
+		WaitTimeoutMs: 500,
+	})
+	if err != nil || acq.GetTask() == nil || !strings.Contains(acq.GetTask().GetTraceparent(), msgBody.TraceID) {
+		t.Fatalf("expected task traceparent containing %s, got task=%+v err=%v", msgBody.TraceID, acq.GetTask(), err)
 	}
 }
