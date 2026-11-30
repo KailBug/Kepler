@@ -69,6 +69,7 @@ Kepler/
 ├── deploy/
 │   ├── compose.yaml          # 本地 PostgreSQL 16 + Jaeger（+ 可选 Redis）编排
 │   └── policy.example.yaml   # 声明式工具策略示例
+├── demo_http_proxy.go        # http_proxy 本地演示上游服务（体验凭证注入、HITL 审批与脱敏）
 └── .env.example              # 完整环境变量参考模板
 ```
 
@@ -213,7 +214,7 @@ npm --prefix ..\Kepler-Harness run start:worker
 
 1. **查看在线集群与治理策略**：打开 `http://127.0.0.1:8080`，确认 **Workers** 页签中 `worker-a`、`worker-b` 均为 `online`，**Gateway & Audit** 页签展示 `python_exec (allow)` 与 `http_proxy (require_approval)`。
 2. **gVisor 沙箱隔离执行**：在 **Sessions** 新建会话，要求 Agent 用 Python 计算数据并尝试访问外网或写 `/etc`；观察 `python_exec` 正常产出计算结果，同时断网与只读根文件系统拦截生效。
-3. **高危工具 HITL 审批与凭证脱敏**：触发配置了 `KEPLER_PROXY_TARGETS` 的 `http_proxy` 调用；会话自动挂起为 `waiting_approval`，在 Console 点击 **批准继续**，随后在 **Gateway & Audit** 查看调用记录，确认真实密钥仅在网关注入且输出与审计全部替换为 `[REDACTED]`。
+3. **高危工具 HITL 审批与凭证脱敏**：另开终端运行 `go run demo_http_proxy.go` 启动本地模拟上游服务，并按其打印的 `KEPLER_PROXY_TARGETS` 环境变量启动 `keplerd`；在 Console 发送其提示的查询/扣费指令，触发 `http_proxy` 后会话自动挂起为 `waiting_approval`，点击 **批准继续**，随后在回复与 **Gateway & Audit** 中确认真实密钥仅在网关注入、输出与审计均已自动替换为 `[REDACTED]`。
 4. **真多 Worker `kill -9` 宕机接管**：调短 `KEPLER_LEASE_TTL=5s` 后执行长任务，在 `worker-a` 执行途中强杀其进程；观察 **Workers** 视图中 `worker-a` 转为 `stale`，**Sessions** 顶部 `epoch` 从 `1` 升至 `2` 且 `activeWorkerId` 切换为 `worker-b`，任务无损续跑完成且已执行工具命中 PG 幂等缓存（零重复副作用）。
 5. **跨语言全链路追踪火焰图**：点击 Session 顶部 `Trace <id> ↗` 直达 Jaeger，查看单条 `trace_id` 下串联 `keplerd`（HTTP / Task / MCP Gateway / Sandbox）与 `kepler-harness-worker`（`gen_ai.chat` / `gen_ai.execute_tool`）的完整父子 Span。
 
