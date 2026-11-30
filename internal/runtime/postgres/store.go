@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/KailBug/Kepler/internal/runtime"
+	"github.com/KailBug/Kepler/internal/telemetry"
 	"github.com/KailBug/Kepler/migrations"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -37,10 +38,14 @@ func (s *Store) WithClock(fn func() time.Time) *Store {
 
 func (s *Store) nowMs() int64 { return s.now().UnixMilli() }
 
-// Migrate applies the embedded initial schema idempotently.
+// Migrate applies the embedded runtime schemas idempotently.
 func (s *Store) Migrate(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, migrations.InitSQL)
-	return err
+	for _, sql := range []string{migrations.InitSQL, migrations.TraceSQL} {
+		if _, err := s.pool.Exec(ctx, sql); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) RegisterWorker(ctx context.Context, reg runtime.WorkerRegistration) error {
@@ -129,13 +134,13 @@ func (s *Store) ListSessions(ctx context.Context, agentID string, limit int) ([]
 	)
 	if agentID != "" {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, created_at_ms, updated_at_ms
+			SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, last_trace_id, created_at_ms, updated_at_ms
 			FROM sessions WHERE agent_id = $1
 			ORDER BY updated_at_ms DESC, id DESC LIMIT $2
 		`, agentID, limit)
 	} else {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, created_at_ms, updated_at_ms
+			SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, last_trace_id, created_at_ms, updated_at_ms
 			FROM sessions
 			ORDER BY updated_at_ms DESC, id DESC LIMIT $1
 		`, limit)
@@ -150,7 +155,7 @@ func (s *Store) ListSessions(ctx context.Context, agentID string, limit int) ([]
 		var sess runtime.Session
 		if err := rows.Scan(
 			&sess.ID, &sess.AgentID, &sess.Title, &sess.Status, &sess.LastSeq,
-			&sess.ActiveWorkerID, &sess.LeaseEpoch, &sess.CreatedAtMs, &sess.UpdatedAtMs,
+			&sess.ActiveWorkerID, &sess.LeaseEpoch, &sess.LastTraceID, &sess.CreatedAtMs, &sess.UpdatedAtMs,
 		); err != nil {
 			return nil, err
 		}
@@ -162,11 +167,11 @@ func (s *Store) ListSessions(ctx context.Context, agentID string, limit int) ([]
 func (s *Store) GetSession(ctx context.Context, sessionID string) (runtime.Session, []runtime.Event, error) {
 	var sess runtime.Session
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, created_at_ms, updated_at_ms
+		SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, last_trace_id, created_at_ms, updated_at_ms
 		FROM sessions WHERE id = $1
 	`, sessionID).Scan(
 		&sess.ID, &sess.AgentID, &sess.Title, &sess.Status, &sess.LastSeq,
-		&sess.ActiveWorkerID, &sess.LeaseEpoch, &sess.CreatedAtMs, &sess.UpdatedAtMs,
+		&sess.ActiveWorkerID, &sess.LeaseEpoch, &sess.LastTraceID, &sess.CreatedAtMs, &sess.UpdatedAtMs,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return runtime.Session{}, nil, runtime.ErrNotFound
@@ -244,9 +249,15 @@ func (s *Store) SubmitUserMessage(ctx context.Context, sessionID, text string) (
 		}
 		title = string(runes)
 	}
+	traceparent := telemetry.InjectTraceparent(ctx)
+	traceID := telemetry.TraceIDFromTraceparent(traceparent)
 	if _, err := tx.Exec(ctx, `
-		UPDATE sessions SET title = $1, status = $2, last_seq = $3, updated_at_ms = $4 WHERE id = $5
-	`, title, runtime.SessionStatusRunning, ev.Seq, now, sessionID); err != nil {
+		UPDATE sessions
+		SET title = $1, status = $2, last_seq = $3,
+		    last_trace_id = CASE WHEN $4 <> '' THEN $4 ELSE last_trace_id END,
+		    updated_at_ms = $5
+		WHERE id = $6
+	`, title, runtime.SessionStatusRunning, ev.Seq, traceID, now, sessionID); err != nil {
 		return "", runtime.Event{}, runtime.Task{}, err
 	}
 
@@ -256,13 +267,14 @@ func (s *Store) SubmitUserMessage(ctx context.Context, sessionID, text string) (
 		TurnID:      turnID,
 		AgentID:     agentID,
 		Status:      runtime.TaskStatusPending,
+		Traceparent: traceparent,
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, created_at_ms, updated_at_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $6)
-	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, now); err != nil {
+		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, traceparent, created_at_ms, updated_at_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, task.Traceparent, now); err != nil {
 		return "", runtime.Event{}, runtime.Task{}, err
 	}
 
@@ -331,9 +343,15 @@ func (s *Store) ResolveApproval(ctx context.Context, sessionID, toolCallID strin
 	`, ev.ID, ev.SessionID, ev.Seq, ev.TurnID, ev.Type, ev.Payload, ev.TsMs); err != nil {
 		return runtime.Event{}, runtime.Task{}, err
 	}
+	traceparent := telemetry.InjectTraceparent(ctx)
+	traceID := telemetry.TraceIDFromTraceparent(traceparent)
 	if _, err := tx.Exec(ctx, `
-		UPDATE sessions SET status = $1, last_seq = $2, updated_at_ms = $3 WHERE id = $4
-	`, runtime.SessionStatusRunning, ev.Seq, now, sessionID); err != nil {
+		UPDATE sessions
+		SET status = $1, last_seq = $2,
+		    last_trace_id = CASE WHEN $3 <> '' THEN $3 ELSE last_trace_id END,
+		    updated_at_ms = $4
+		WHERE id = $5
+	`, runtime.SessionStatusRunning, ev.Seq, traceID, now, sessionID); err != nil {
 		return runtime.Event{}, runtime.Task{}, err
 	}
 
@@ -343,13 +361,14 @@ func (s *Store) ResolveApproval(ctx context.Context, sessionID, toolCallID strin
 		TurnID:      turnID,
 		AgentID:     agentID,
 		Status:      runtime.TaskStatusPending,
+		Traceparent: traceparent,
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, created_at_ms, updated_at_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $6)
-	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, now); err != nil {
+		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, traceparent, created_at_ms, updated_at_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, task.Traceparent, now); err != nil {
 		return runtime.Event{}, runtime.Task{}, err
 	}
 	if err := notifyEvents(ctx, tx, sessionID, ev.Seq); err != nil {
