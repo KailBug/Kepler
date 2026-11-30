@@ -66,6 +66,9 @@ Kepler/
 │   ├── sandbox/              # SandboxProvider 接口与 Docker / gVisor runsc 实现
 │   └── telemetry/            # Go OpenTelemetry SDK + W3C traceparent 传播
 ├── web/                      # Kepler Control Plane 前端（React + Vite + TypeScript）
+├── docs/
+│   ├── ARCHITECTURE.md       # 系统总体架构、核心模块拆解与 ADR 决策
+│   └── ROADMAP.md            # 分阶段开发路线图与已落地状态清单
 ├── deploy/
 │   ├── compose.yaml          # 本地 PostgreSQL 16 + Jaeger（+ 可选 Redis）编排
 │   └── policy.example.yaml   # 声明式工具策略示例
