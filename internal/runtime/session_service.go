@@ -7,6 +7,9 @@ import (
 	connect "connectrpc.com/connect/v2"
 	keplerv1 "github.com/KailBug/Kepler/gen/go/kepler/v1"
 	"github.com/KailBug/Kepler/gen/go/kepler/v1/keplerv1connect"
+	"github.com/KailBug/Kepler/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // SessionServiceOptions wires notifications between SessionService, Broadcaster, and WorkerService.
@@ -92,10 +95,17 @@ func (s *SessionService) SendMessage(ctx context.Context, req *keplerv1.SendMess
 	if strings.TrimSpace(req.GetText()) == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, "text must be non-empty")
 	}
+	ctx, span := telemetry.Tracer("kepler.runtime").Start(ctx, "kepler.session.send_message")
+	defer span.End()
+	span.SetAttributes(attribute.String("kepler.session_id", req.GetSessionId()))
+
 	turnID, _, _, err := s.store.SubmitUserMessage(ctx, req.GetSessionId(), req.GetText())
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return nil, mapStoreError(err)
 	}
+	span.SetAttributes(attribute.String("kepler.turn_id", turnID))
 	s.broadcaster.Notify(req.GetSessionId())
 	s.notifyTask()
 	return &keplerv1.SendMessageResponse{TurnId: turnID}, nil
@@ -105,7 +115,17 @@ func (s *SessionService) ResolveApproval(ctx context.Context, req *keplerv1.Reso
 	if req.GetSessionId() == "" || req.GetToolCallId() == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, "session_id and tool_call_id are required")
 	}
+	ctx, span := telemetry.Tracer("kepler.runtime").Start(ctx, "kepler.session.resolve_approval")
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("kepler.session_id", req.GetSessionId()),
+		attribute.String("kepler.tool_call_id", req.GetToolCallId()),
+		attribute.Bool("kepler.approval.approved", req.GetApproved()),
+	)
+
 	if _, _, err := s.store.ResolveApproval(ctx, req.GetSessionId(), req.GetToolCallId(), req.GetApproved(), req.GetReason()); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return nil, mapStoreError(err)
 	}
 	s.broadcaster.Notify(req.GetSessionId())
