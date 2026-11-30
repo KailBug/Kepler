@@ -8,6 +8,9 @@ import (
 
 	connect "connectrpc.com/connect/v2"
 	keplerv1 "github.com/KailBug/Kepler/gen/go/kepler/v1"
+	"github.com/KailBug/Kepler/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 const (
@@ -125,6 +128,16 @@ func (w *WorkerService) AcquireTask(ctx context.Context, req *keplerv1.AcquireTa
 		}
 		if acq != nil {
 			w.taskSessions.Store(acq.Task.ID, acq.Task.SessionID)
+			spanCtx := telemetry.ExtractTraceparent(ctx, acq.Task.Traceparent)
+			_, acqSpan := telemetry.Tracer("kepler.runtime").Start(spanCtx, "kepler.worker.acquire_task")
+			acqSpan.SetAttributes(
+				attribute.String("kepler.worker_id", req.GetWorkerId()),
+				attribute.String("kepler.session_id", acq.Task.SessionID),
+				attribute.String("kepler.task_id", acq.Task.ID),
+				attribute.String("kepler.turn_id", acq.Task.TurnID),
+				attribute.Int64("kepler.lease_epoch", acq.Task.Lease.Epoch),
+			)
+			acqSpan.End()
 			pbEvents := make([]*keplerv1.SessionEvent, len(acq.Events))
 			for i, ev := range acq.Events {
 				pbEv, err := EventToProto(ev)
@@ -181,18 +194,30 @@ func (w *WorkerService) AppendEvents(ctx context.Context, req *keplerv1.AppendEv
 	if req.GetSessionId() == "" || req.GetLeaseId() == "" || req.GetEpoch() <= 0 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, "session_id, lease_id, and positive epoch are required")
 	}
+	ctx, span := telemetry.Tracer("kepler.runtime").Start(ctx, "kepler.runtime.append_events")
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("kepler.session_id", req.GetSessionId()),
+		attribute.Int64("kepler.lease_epoch", req.GetEpoch()),
+		attribute.Int("kepler.events_count", len(req.GetEvents())),
+	)
 	events := make([]Event, len(req.GetEvents()))
 	for i, pbEv := range req.GetEvents() {
 		ev, err := EventFromProto(pbEv)
 		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			return nil, connect.NewError(connect.CodeInvalidArgument, err.Error())
 		}
 		events[i] = ev
 	}
 	lastSeq, err := w.store.AppendEvents(ctx, req.GetSessionId(), req.GetLeaseId(), req.GetEpoch(), events)
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return nil, mapStoreError(err)
 	}
+	span.SetAttributes(attribute.Int64("kepler.last_seq", lastSeq))
 	if w.onEventsAppended != nil && len(events) > 0 {
 		w.onEventsAppended(req.GetSessionId(), lastSeq)
 	}
