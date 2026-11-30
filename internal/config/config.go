@@ -20,6 +20,7 @@ type Config struct {
 	PolicyFile     string // optional path to YAML/JSON tool governance policy
 	OTLPEndpoint   string // optional OTLP HTTP endpoint (e.g. "http://127.0.0.1:4318")
 	JaegerUIURL    string // optional Jaeger UI base URL for console trace links
+	WebDistDir     string // optional path to built Kepler Console static bundle (default auto-detect web/dist)
 	LogLevel       string
 }
 
@@ -43,6 +44,7 @@ func LoadFromEnv() Config {
 		PolicyFile:     os.Getenv("KEPLER_POLICY_FILE"),
 		OTLPEndpoint:   os.Getenv("KEPLER_OTLP_ENDPOINT"),
 		JaegerUIURL:    envOrDefault("KEPLER_JAEGER_UI_URL", "http://127.0.0.1:16686"),
+		WebDistDir:     envOrDefault("KEPLER_WEB_DIST", "web/dist"),
 		LogLevel:       envOrDefault("KEPLER_LOG_LEVEL", "info"),
 	}
 }
