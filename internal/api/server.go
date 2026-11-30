@@ -12,6 +12,7 @@ import (
 
 	connect "connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
+	"github.com/KailBug/Kepler/internal/telemetry"
 )
 
 // Server is the HTTP/Connect-RPC transport module for keplerd.
@@ -77,7 +78,10 @@ func (s *Server) Start(_ context.Context) error {
 	}
 	s.listener = ln
 	s.httpServer = &http.Server{
-		Handler:           s.mux,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx := telemetry.ExtractHTTPHeaders(r.Context(), r.Header)
+			s.mux.ServeHTTP(w, r.WithContext(ctx))
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
