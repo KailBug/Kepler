@@ -14,13 +14,14 @@ import (
 
 // Store is an in-memory implementation of runtime.Store for fast unit tests.
 type Store struct {
-	mu       sync.Mutex
-	now      func() time.Time
-	sessions map[string]*runtime.Session
-	events   map[string][]runtime.Event
-	tasks    map[string]*runtime.Task
-	taskSeq  []string
-	workers  map[string]workerRecord
+	mu          sync.Mutex
+	now         func() time.Time
+	maxAttempts int
+	sessions    map[string]*runtime.Session
+	events      map[string][]runtime.Event
+	tasks       map[string]*runtime.Task
+	taskSeq     []string
+	workers     map[string]workerRecord
 }
 
 type workerRecord struct {
@@ -32,17 +33,26 @@ type workerRecord struct {
 
 func New() *Store {
 	return &Store{
-		now:      time.Now,
-		sessions: make(map[string]*runtime.Session),
-		events:   make(map[string][]runtime.Event),
-		tasks:    make(map[string]*runtime.Task),
-		workers:  make(map[string]workerRecord),
+		now:         time.Now,
+		maxAttempts: runtime.DefaultMaxTaskAttempts,
+		sessions:    make(map[string]*runtime.Session),
+		events:      make(map[string][]runtime.Event),
+		tasks:       make(map[string]*runtime.Task),
+		workers:     make(map[string]workerRecord),
 	}
 }
 
 // WithClock overrides the clock (useful in tests for lease expiration).
 func (s *Store) WithClock(fn func() time.Time) *Store {
 	s.now = fn
+	return s
+}
+
+// WithMaxAttempts overrides the default max_attempts assigned to newly created tasks.
+func (s *Store) WithMaxAttempts(maxAttempts int) *Store {
+	if maxAttempts > 0 {
+		s.maxAttempts = maxAttempts
+	}
 	return s
 }
 
@@ -147,6 +157,16 @@ func (s *Store) GetSession(_ context.Context, sessionID string) (runtime.Session
 	return *sess, evs, nil
 }
 
+func (s *Store) GetTask(_ context.Context, taskID string) (runtime.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	task, ok := s.tasks[taskID]
+	if !ok {
+		return runtime.Task{}, runtime.ErrNotFound
+	}
+	return *task, nil
+}
+
 func (s *Store) ListEvents(_ context.Context, sessionID string, sinceSeq int64) ([]runtime.Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -208,6 +228,7 @@ func (s *Store) SubmitUserMessage(ctx context.Context, sessionID, text string) (
 		TurnID:      turnID,
 		AgentID:     sess.AgentID,
 		Status:      runtime.TaskStatusPending,
+		MaxAttempts: s.maxAttempts,
 		Traceparent: traceparent,
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
@@ -266,6 +287,7 @@ func (s *Store) ResolveApproval(ctx context.Context, sessionID, toolCallID strin
 		TurnID:      turnID,
 		AgentID:     sess.AgentID,
 		Status:      runtime.TaskStatusPending,
+		MaxAttempts: s.maxAttempts,
 		Traceparent: traceparent,
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
@@ -299,6 +321,7 @@ func (s *Store) ResumeSession(_ context.Context, sessionID string) (runtime.Task
 		TurnID:      turnID,
 		AgentID:     sess.AgentID,
 		Status:      runtime.TaskStatusPending,
+		MaxAttempts: s.maxAttempts,
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
 	}
@@ -318,12 +341,40 @@ func (s *Store) CancelSession(_ context.Context, sessionID string) error {
 	for _, task := range s.tasks {
 		if task.SessionID == sessionID && (task.Status == runtime.TaskStatusPending || task.Status == runtime.TaskStatusLeased) {
 			task.Status = runtime.TaskStatusCancelled
+			task.CancelRequestedAtMs = now
+			task.Lease.CancelRequested = true
 			task.UpdatedAtMs = now
 		}
 	}
 	sess.Status = runtime.SessionStatusIdle
 	sess.ActiveWorkerID = ""
 	sess.UpdatedAtMs = now
+	return nil
+}
+
+func (s *Store) CancelTask(_ context.Context, taskID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	task, ok := s.tasks[taskID]
+	if !ok {
+		return runtime.ErrNotFound
+	}
+	if task.Status == runtime.TaskStatusCancelled {
+		return nil
+	}
+	if runtime.IsTerminalTaskStatus(task.Status) || task.Status == runtime.TaskStatusSuspended {
+		return runtime.ErrTaskTerminal
+	}
+	now := s.nowMs()
+	task.Status = runtime.TaskStatusCancelled
+	task.CancelRequestedAtMs = now
+	task.Lease.CancelRequested = true
+	task.UpdatedAtMs = now
+	if sess, ok := s.sessions[task.SessionID]; ok && sess.Status == runtime.SessionStatusRunning {
+		sess.Status = runtime.SessionStatusIdle
+		sess.ActiveWorkerID = ""
+		sess.UpdatedAtMs = now
+	}
 	return nil
 }
 
@@ -431,6 +482,7 @@ func (s *Store) FailTask(_ context.Context, taskID, leaseID string, epoch int64,
 	}
 	now := s.nowMs()
 	task.Error = errMsg
+	task.LastErrorAtMs = now
 	task.UpdatedAtMs = now
 	if retryable {
 		task.Status = runtime.TaskStatusPending
