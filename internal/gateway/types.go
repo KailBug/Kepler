@@ -5,12 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 )
 
 var (
 	ErrToolNotFound          = errors.New("tool not found")
 	ErrToolAlreadyRegistered = errors.New("tool already registered")
 	ErrIdempotencyInProgress = errors.New("idempotent tool call is already in progress")
+)
+
+const (
+	IdempotencyStatusInProgress = "in_progress"
+	IdempotencyStatusCompleted  = "completed"
+
+	DefaultIdempotencyLeaseTTL = 2 * time.Minute
 )
 
 // ToolMetadata describes an MCP tool exposed by the Gateway.
@@ -29,6 +37,7 @@ type CallContext struct {
 	TurnID         string
 	ToolCallID     string
 	IdempotencyKey string
+	LeaseEpoch     int64
 }
 
 // CallResult is the normalized MCP tool output stored in idempotency cache and returned to callers.
