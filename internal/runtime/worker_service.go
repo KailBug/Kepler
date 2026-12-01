@@ -279,7 +279,9 @@ func mapStoreError(err error) error {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return connect.NewError(connect.CodeNotFound, err.Error())
-	case errors.Is(err, ErrStaleEpoch):
+	case errors.Is(err, ErrTaskCancelled):
+		return connect.NewError(connect.CodeCanceled, err.Error())
+	case errors.Is(err, ErrStaleEpoch), errors.Is(err, ErrTaskDeadLettered), errors.Is(err, ErrTaskTerminal):
 		return connect.NewError(connect.CodeFailedPrecondition, err.Error())
 	case errors.Is(err, ErrSeqConflict):
 		return connect.NewError(connect.CodeAborted, err.Error())
