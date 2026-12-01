@@ -19,14 +19,16 @@ const NotifyChannel = "kepler_events"
 
 // Store implements runtime.Store backed by PostgreSQL (ACID + SKIP LOCKED + Epoch Fencing).
 type Store struct {
-	pool *pgxpool.Pool
-	now  func() time.Time
+	pool        *pgxpool.Pool
+	now         func() time.Time
+	maxAttempts int
 }
 
 func New(pool *pgxpool.Pool) *Store {
 	return &Store{
-		pool: pool,
-		now:  time.Now,
+		pool:        pool,
+		now:         time.Now,
+		maxAttempts: runtime.DefaultMaxTaskAttempts,
 	}
 }
 
@@ -36,11 +38,19 @@ func (s *Store) WithClock(fn func() time.Time) *Store {
 	return s
 }
 
+// WithMaxAttempts overrides the default max_attempts assigned to newly created tasks.
+func (s *Store) WithMaxAttempts(maxAttempts int) *Store {
+	if maxAttempts > 0 {
+		s.maxAttempts = maxAttempts
+	}
+	return s
+}
+
 func (s *Store) nowMs() int64 { return s.now().UnixMilli() }
 
 // Migrate applies the embedded runtime schemas idempotently.
 func (s *Store) Migrate(ctx context.Context) error {
-	for _, sql := range []string{migrations.InitSQL, migrations.TraceSQL} {
+	for _, sql := range []string{migrations.InitSQL, migrations.TraceSQL, migrations.TaskRetrySQL} {
 		if _, err := s.pool.Exec(ctx, sql); err != nil {
 			return err
 		}
@@ -186,6 +196,30 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (runtime.Sessi
 	return sess, evs, nil
 }
 
+func (s *Store) GetTask(ctx context.Context, taskID string) (runtime.Task, error) {
+	var task runtime.Task
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, session_id, turn_id, agent_id, status, worker_id,
+		       lease_id, lease_epoch, lease_expires_at_ms,
+		       attempts, max_attempts, last_error_at_ms, cancel_requested_at_ms,
+		       traceparent, error, created_at_ms, updated_at_ms
+		FROM tasks WHERE id = $1
+	`, taskID).Scan(
+		&task.ID, &task.SessionID, &task.TurnID, &task.AgentID, &task.Status, &task.WorkerID,
+		&task.Lease.LeaseID, &task.Lease.Epoch, &task.Lease.ExpiresAtMs,
+		&task.Attempts, &task.MaxAttempts, &task.LastErrorAtMs, &task.CancelRequestedAtMs,
+		&task.Traceparent, &task.Error, &task.CreatedAtMs, &task.UpdatedAtMs,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return runtime.Task{}, runtime.ErrNotFound
+	}
+	if err != nil {
+		return runtime.Task{}, err
+	}
+	task.Lease.CancelRequested = task.CancelRequestedAtMs > 0
+	return task, nil
+}
+
 func (s *Store) ListEvents(ctx context.Context, sessionID string, sinceSeq int64) ([]runtime.Event, error) {
 	var exists bool
 	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE id = $1)`, sessionID).Scan(&exists); err != nil {
@@ -267,14 +301,15 @@ func (s *Store) SubmitUserMessage(ctx context.Context, sessionID, text string) (
 		TurnID:      turnID,
 		AgentID:     agentID,
 		Status:      runtime.TaskStatusPending,
+		MaxAttempts: s.maxAttempts,
 		Traceparent: traceparent,
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, traceparent, created_at_ms, updated_at_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
-	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, task.Traceparent, now); err != nil {
+		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, max_attempts, traceparent, created_at_ms, updated_at_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, task.MaxAttempts, task.Traceparent, now); err != nil {
 		return "", runtime.Event{}, runtime.Task{}, err
 	}
 
@@ -361,14 +396,15 @@ func (s *Store) ResolveApproval(ctx context.Context, sessionID, toolCallID strin
 		TurnID:      turnID,
 		AgentID:     agentID,
 		Status:      runtime.TaskStatusPending,
+		MaxAttempts: s.maxAttempts,
 		Traceparent: traceparent,
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, traceparent, created_at_ms, updated_at_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
-	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, task.Traceparent, now); err != nil {
+		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, max_attempts, traceparent, created_at_ms, updated_at_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, task.MaxAttempts, task.Traceparent, now); err != nil {
 		return runtime.Event{}, runtime.Task{}, err
 	}
 	if err := notifyEvents(ctx, tx, sessionID, ev.Seq); err != nil {
@@ -422,13 +458,14 @@ func (s *Store) ResumeSession(ctx context.Context, sessionID string) (runtime.Ta
 		TurnID:      turnID,
 		AgentID:     agentID,
 		Status:      runtime.TaskStatusPending,
+		MaxAttempts: s.maxAttempts,
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, created_at_ms, updated_at_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $6)
-	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, now); err != nil {
+		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, max_attempts, created_at_ms, updated_at_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, task.MaxAttempts, now); err != nil {
 		return runtime.Task{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -455,9 +492,48 @@ func (s *Store) CancelSession(ctx context.Context, sessionID string) error {
 		return runtime.ErrNotFound
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE tasks SET status = $1, updated_at_ms = $2
+		UPDATE tasks SET status = $1, cancel_requested_at_ms = $2, updated_at_ms = $2
 		WHERE session_id = $3 AND status IN ($4, $5)
 	`, runtime.TaskStatusCancelled, now, sessionID, runtime.TaskStatusPending, runtime.TaskStatusLeased); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) CancelTask(ctx context.Context, taskID string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var sessionID, status string
+	err = tx.QueryRow(ctx, `
+		SELECT session_id, status FROM tasks WHERE id = $1 FOR UPDATE
+	`, taskID).Scan(&sessionID, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return runtime.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if status == runtime.TaskStatusCancelled {
+		return nil
+	}
+	if runtime.IsTerminalTaskStatus(status) || status == runtime.TaskStatusSuspended {
+		return runtime.ErrTaskTerminal
+	}
+
+	now := s.nowMs()
+	if _, err := tx.Exec(ctx, `
+		UPDATE tasks SET status = $1, cancel_requested_at_ms = $2, updated_at_ms = $2 WHERE id = $3
+	`, runtime.TaskStatusCancelled, now, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE sessions SET status = $1, active_worker_id = '', updated_at_ms = $2
+		WHERE id = $3 AND status = $4
+	`, runtime.SessionStatusIdle, now, sessionID, runtime.SessionStatusRunning); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -474,7 +550,9 @@ func (s *Store) AcquireTask(ctx context.Context, workerID string, leaseTTL time.
 	now := s.nowMs()
 	var task runtime.Task
 	err = tx.QueryRow(ctx, `
-		SELECT id, session_id, turn_id, agent_id, lease_epoch, traceparent, created_at_ms
+		SELECT id, session_id, turn_id, agent_id, lease_epoch,
+		       attempts, max_attempts, last_error_at_ms, cancel_requested_at_ms,
+		       traceparent, error, created_at_ms
 		FROM tasks
 		WHERE status = $1
 		   OR (status = $2 AND lease_expires_at_ms <= $3)
@@ -482,7 +560,9 @@ func (s *Store) AcquireTask(ctx context.Context, workerID string, leaseTTL time.
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
 	`, runtime.TaskStatusPending, runtime.TaskStatusLeased, now).Scan(
-		&task.ID, &task.SessionID, &task.TurnID, &task.AgentID, &task.Lease.Epoch, &task.Traceparent, &task.CreatedAtMs,
+		&task.ID, &task.SessionID, &task.TurnID, &task.AgentID, &task.Lease.Epoch,
+		&task.Attempts, &task.MaxAttempts, &task.LastErrorAtMs, &task.CancelRequestedAtMs,
+		&task.Traceparent, &task.Error, &task.CreatedAtMs,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -630,7 +710,8 @@ func (s *Store) FailTask(ctx context.Context, taskID, leaseID string, epoch int6
 	if retryable {
 		err = tx.QueryRow(ctx, `
 			UPDATE tasks
-			SET status = $1, worker_id = '', lease_id = '', lease_expires_at_ms = 0, error = $2, updated_at_ms = $3
+			SET status = $1, worker_id = '', lease_id = '', lease_expires_at_ms = 0,
+			    error = $2, last_error_at_ms = $3, updated_at_ms = $3
 			WHERE id = $4 AND status = $5 AND lease_id = $6 AND lease_epoch = $7
 			RETURNING session_id
 		`, runtime.TaskStatusPending, errMsg, now, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&sessionID)
@@ -650,7 +731,7 @@ func (s *Store) FailTask(ctx context.Context, taskID, leaseID string, epoch int6
 
 	err = tx.QueryRow(ctx, `
 		UPDATE tasks
-		SET status = $1, error = $2, updated_at_ms = $3
+		SET status = $1, error = $2, last_error_at_ms = $3, updated_at_ms = $3
 		WHERE id = $4 AND status = $5 AND lease_id = $6 AND lease_epoch = $7
 		RETURNING session_id
 	`, runtime.TaskStatusFailed, errMsg, now, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&sessionID)
