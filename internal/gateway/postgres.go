@@ -16,25 +16,50 @@ import (
 
 // PostgresStore persists MCP Gateway idempotency records and audit logs in PostgreSQL.
 type PostgresStore struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	now      func() time.Time
+	leaseTTL time.Duration
 }
 
 func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
-	return &PostgresStore{pool: pool}
+	return &PostgresStore{
+		pool:     pool,
+		now:      time.Now,
+		leaseTTL: DefaultIdempotencyLeaseTTL,
+	}
+}
+
+// WithClock overrides the clock used for idempotency lock expiry and audit timestamps.
+func (s *PostgresStore) WithClock(fn func() time.Time) *PostgresStore {
+	s.now = fn
+	return s
+}
+
+// WithLeaseTTL overrides the default in_progress idempotency lock TTL.
+func (s *PostgresStore) WithLeaseTTL(ttl time.Duration) *PostgresStore {
+	if ttl > 0 {
+		s.leaseTTL = ttl
+	}
+	return s
 }
 
 func (s *PostgresStore) Migrate(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, migrations.GatewaySQL)
-	return err
+	for _, sql := range []string{migrations.GatewaySQL, migrations.TaskRetrySQL} {
+		if _, err := s.pool.Exec(ctx, sql); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *PostgresStore) BeginIdempotency(ctx context.Context, key, toolName, sessionID, turnID string) (*CallResult, bool, error) {
-	now := time.Now().UnixMilli()
+	now := s.now().UnixMilli()
+	expiresAt := now + s.leaseTTL.Milliseconds()
 	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO tool_idempotency (idempotency_key, tool_name, session_id, turn_id, status, created_at_ms, updated_at_ms)
-		VALUES ($1, $2, $3, $4, 'in_progress', $5, $5)
+		INSERT INTO tool_idempotency (idempotency_key, tool_name, session_id, turn_id, status, lease_expires_at_ms, created_at_ms, updated_at_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
 		ON CONFLICT (idempotency_key) DO NOTHING
-	`, key, toolName, sessionID, turnID, now)
+	`, key, toolName, sessionID, turnID, IdempotencyStatusInProgress, expiresAt, now)
 	if err != nil {
 		return nil, false, err
 	}
@@ -56,7 +81,7 @@ func (s *PostgresStore) BeginIdempotency(ctx context.Context, key, toolName, ses
 	if err != nil {
 		return nil, false, err
 	}
-	if status == "in_progress" {
+	if status == IdempotencyStatusInProgress {
 		return nil, false, ErrIdempotencyInProgress
 	}
 	var cached CallResult
@@ -74,16 +99,17 @@ func (s *PostgresStore) FinishIdempotency(ctx context.Context, key string, resul
 		return err
 	}
 	_, err = s.pool.Exec(ctx, `
-		UPDATE tool_idempotency SET status = 'completed', result = $1, updated_at_ms = $2
-		WHERE idempotency_key = $3
-	`, raw, time.Now().UnixMilli(), key)
+		UPDATE tool_idempotency
+		SET status = $1, result = $2, lease_expires_at_ms = 0, updated_at_ms = $3
+		WHERE idempotency_key = $4
+	`, IdempotencyStatusCompleted, raw, s.now().UnixMilli(), key)
 	return err
 }
 
 func (s *PostgresStore) AbortIdempotency(ctx context.Context, key string) error {
 	_, err := s.pool.Exec(ctx, `
-		DELETE FROM tool_idempotency WHERE idempotency_key = $1 AND status = 'in_progress'
-	`, key)
+		DELETE FROM tool_idempotency WHERE idempotency_key = $1 AND status = $2
+	`, key, IdempotencyStatusInProgress)
 	return err
 }
 
@@ -92,7 +118,7 @@ func (s *PostgresStore) RecordAudit(ctx context.Context, entry AuditEntry) error
 		entry.ID = uuid.NewString()
 	}
 	if entry.CreatedAtMs == 0 {
-		entry.CreatedAtMs = time.Now().UnixMilli()
+		entry.CreatedAtMs = s.now().UnixMilli()
 	}
 	args := entry.Arguments
 	if len(args) == 0 {
