@@ -17,7 +17,12 @@ var GatewaySQL string
 //go:embed 003_trace.sql
 var TraceSQL string
 
+// TaskRetrySQL adds task retry/dead-letter/cancellation fields and idempotency lock expiry.
+//
+//go:embed 004_task_retry.sql
+var TaskRetrySQL string
+
 // All returns all embedded SQL migrations in execution order.
 func All() []string {
-	return []string{InitSQL, GatewaySQL, TraceSQL}
+	return []string{InitSQL, GatewaySQL, TraceSQL, TaskRetrySQL}
 }
