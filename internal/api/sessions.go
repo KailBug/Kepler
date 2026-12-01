@@ -423,7 +423,12 @@ func writeStoreError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, runtime.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
-	case errors.Is(err, runtime.ErrSessionBusy), errors.Is(err, runtime.ErrNotWaitingReview), errors.Is(err, runtime.ErrStaleEpoch):
+	case errors.Is(err, runtime.ErrSessionBusy),
+		errors.Is(err, runtime.ErrNotWaitingReview),
+		errors.Is(err, runtime.ErrStaleEpoch),
+		errors.Is(err, runtime.ErrTaskCancelled),
+		errors.Is(err, runtime.ErrTaskDeadLettered),
+		errors.Is(err, runtime.ErrTaskTerminal):
 		writeError(w, http.StatusConflict, "conflict", err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
