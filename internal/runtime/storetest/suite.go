@@ -210,4 +210,89 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected 4 events on resume, got %d", len(resumed.Events))
 		}
 	})
+
+	t.Run("TaskMetadataGetAndCancel", func(t *testing.T) {
+		ctx := context.Background()
+		store, advance := newStore(t)
+
+		if _, err := store.GetTask(ctx, "missing-task"); !errors.Is(err, runtime.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for missing task, got %v", err)
+		}
+		if err := store.CancelTask(ctx, "missing-task"); !errors.Is(err, runtime.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound cancelling missing task, got %v", err)
+		}
+
+		sess, err := store.CreateSession(ctx, "agent-meta")
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		_, _, createdTask, err := store.SubmitUserMessage(ctx, sess.ID, "测试重试元数据")
+		if err != nil {
+			t.Fatalf("SubmitUserMessage: %v", err)
+		}
+		if createdTask.MaxAttempts != runtime.DefaultMaxTaskAttempts || createdTask.Attempts != 0 {
+			t.Fatalf("unexpected default task attempts: %+v", createdTask)
+		}
+
+		gotTask, err := store.GetTask(ctx, createdTask.ID)
+		if err != nil {
+			t.Fatalf("GetTask: %v", err)
+		}
+		if gotTask.MaxAttempts != runtime.DefaultMaxTaskAttempts || gotTask.Attempts != 0 || gotTask.LastErrorAtMs != 0 {
+			t.Fatalf("unexpected persisted task metadata: %+v", gotTask)
+		}
+
+		acq, err := store.AcquireTask(ctx, "worker-meta", 10*time.Second)
+		if err != nil || acq == nil {
+			t.Fatalf("AcquireTask: acq=%v err=%v", acq, err)
+		}
+		advance(2 * time.Second)
+		if err := store.FailTask(ctx, acq.Task.ID, acq.Task.Lease.LeaseID, acq.Task.Lease.Epoch, "transient upstream error", true); err != nil {
+			t.Fatalf("FailTask(retryable): %v", err)
+		}
+
+		afterFail, err := store.GetTask(ctx, createdTask.ID)
+		if err != nil {
+			t.Fatalf("GetTask after retryable fail: %v", err)
+		}
+		if afterFail.Status != runtime.TaskStatusPending || afterFail.Error != "transient upstream error" || afterFail.LastErrorAtMs <= 0 {
+			t.Fatalf("unexpected task after retryable fail: %+v", afterFail)
+		}
+
+		// Cancel pending task -> idempotent on repeat -> session returns to idle.
+		advance(time.Second)
+		if err := store.CancelTask(ctx, createdTask.ID); err != nil {
+			t.Fatalf("CancelTask: %v", err)
+		}
+		if err := store.CancelTask(ctx, createdTask.ID); err != nil {
+			t.Fatalf("CancelTask(idempotent): %v", err)
+		}
+		cancelled, err := store.GetTask(ctx, createdTask.ID)
+		if err != nil {
+			t.Fatalf("GetTask after cancel: %v", err)
+		}
+		if cancelled.Status != runtime.TaskStatusCancelled || cancelled.CancelRequestedAtMs <= 0 || !cancelled.Lease.CancelRequested {
+			t.Fatalf("unexpected cancelled task: %+v", cancelled)
+		}
+		gotSess, _, err := store.GetSession(ctx, sess.ID)
+		if err != nil || gotSess.Status != runtime.SessionStatusIdle {
+			t.Fatalf("expected session idle after CancelTask, got sess=%+v err=%v", gotSess, err)
+		}
+
+		// Completed task cannot be cancelled -> ErrTaskTerminal.
+		_, _, task2, err := store.SubmitUserMessage(ctx, sess.ID, "第二轮完成")
+		if err != nil {
+			t.Fatalf("SubmitUserMessage(2): %v", err)
+		}
+		acq2, err := store.AcquireTask(ctx, "worker-meta", 10*time.Second)
+		if err != nil || acq2 == nil {
+			t.Fatalf("AcquireTask(2): acq=%v err=%v", acq2, err)
+		}
+		if err := store.CompleteTask(ctx, acq2.Task.ID, acq2.Task.Lease.LeaseID, acq2.Task.Lease.Epoch); err != nil {
+			t.Fatalf("CompleteTask(2): %v", err)
+		}
+		if err := store.CancelTask(ctx, task2.ID); !errors.Is(err, runtime.ErrTaskTerminal) {
+			t.Fatalf("expected ErrTaskTerminal cancelling completed task, got %v", err)
+		}
+	})
 }
