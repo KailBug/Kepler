@@ -26,22 +26,32 @@ func TestPostgresGatewayStore(t *testing.T) {
 
 	store := gateway.NewPostgresStore(pool)
 	if err := store.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
+		t.Fatalf("Migrate(1): %v", err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate(2) idempotency: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `TRUNCATE TABLE tool_idempotency, tool_audit_logs`); err != nil {
 		t.Fatalf("TRUNCATE: %v", err)
 	}
 
-	// 1. Reserve key -> in_progress conflict -> finish -> cache hit
+	// 1. Reserve key -> verify lease_expires_at_ms > 0 -> in_progress conflict -> finish -> lease_expires_at_ms == 0 -> cache hit
 	cached, acquired, err := store.BeginIdempotency(ctx, "pg-key-1", "python_exec", "s1", "t1")
 	if err != nil || !acquired || cached != nil {
 		t.Fatalf("BeginIdempotency(1): cached=%v acquired=%v err=%v", cached, acquired, err)
+	}
+	var leaseExpiresAtMs int64
+	if err := pool.QueryRow(ctx, `SELECT lease_expires_at_ms FROM tool_idempotency WHERE idempotency_key = $1`, "pg-key-1").Scan(&leaseExpiresAtMs); err != nil || leaseExpiresAtMs <= 0 {
+		t.Fatalf("expected positive lease_expires_at_ms while in_progress, got %d (err=%v)", leaseExpiresAtMs, err)
 	}
 	if _, _, err := store.BeginIdempotency(ctx, "pg-key-1", "python_exec", "s1", "t1"); !errors.Is(err, gateway.ErrIdempotencyInProgress) {
 		t.Fatalf("expected ErrIdempotencyInProgress, got %v", err)
 	}
 	if err := store.FinishIdempotency(ctx, "pg-key-1", gateway.CallResult{Content: "42"}); err != nil {
 		t.Fatalf("FinishIdempotency: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT lease_expires_at_ms FROM tool_idempotency WHERE idempotency_key = $1`, "pg-key-1").Scan(&leaseExpiresAtMs); err != nil || leaseExpiresAtMs != 0 {
+		t.Fatalf("expected lease_expires_at_ms reset to 0 on finish, got %d (err=%v)", leaseExpiresAtMs, err)
 	}
 	cached, acquired, err = store.BeginIdempotency(ctx, "pg-key-1", "python_exec", "s1", "t1")
 	if err != nil || acquired || cached == nil || cached.Content != "42" {
