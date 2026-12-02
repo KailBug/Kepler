@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -14,14 +15,15 @@ import (
 
 // Store is an in-memory implementation of runtime.Store for fast unit tests.
 type Store struct {
-	mu          sync.Mutex
-	now         func() time.Time
-	maxAttempts int
-	sessions    map[string]*runtime.Session
-	events      map[string][]runtime.Event
-	tasks       map[string]*runtime.Task
-	taskSeq     []string
-	workers     map[string]workerRecord
+	mu               sync.Mutex
+	now              func() time.Time
+	maxAttempts      int
+	onSessionUpdated func(sessionID string)
+	sessions         map[string]*runtime.Session
+	events           map[string][]runtime.Event
+	tasks            map[string]*runtime.Task
+	taskSeq          []string
+	workers          map[string]workerRecord
 }
 
 type workerRecord struct {
@@ -54,6 +56,21 @@ func (s *Store) WithMaxAttempts(maxAttempts int) *Store {
 		s.maxAttempts = maxAttempts
 	}
 	return s
+}
+
+// SetOnSessionUpdated registers an optional hook invoked when background scheduling
+// transitions a session state (such as dead-lettering an expired task).
+func (s *Store) SetOnSessionUpdated(fn func(sessionID string)) {
+	s.mu.Lock()
+	s.onSessionUpdated = fn
+	s.mu.Unlock()
+}
+
+func effectiveMaxAttempts(n int) int {
+	if n <= 0 {
+		return runtime.DefaultMaxTaskAttempts
+	}
+	return n
 }
 
 func (s *Store) nowMs() int64 { return s.now().UnixMilli() }
@@ -379,22 +396,54 @@ func (s *Store) CancelTask(_ context.Context, taskID string) error {
 }
 
 func (s *Store) AcquireTask(_ context.Context, workerID string, leaseTTL time.Duration) (*runtime.AcquiredTask, error) {
+	var (
+		deadLetteredSessions []string
+		notify               func(string)
+	)
+	defer func() {
+		if notify != nil {
+			for _, sid := range deadLetteredSessions {
+				notify(sid)
+			}
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	notify = s.onSessionUpdated
 	now := s.nowMs()
 	for _, id := range s.taskSeq {
 		task := s.tasks[id]
-		claimable := task.Status == runtime.TaskStatusPending ||
-			(task.Status == runtime.TaskStatusLeased && task.Lease.ExpiresAtMs <= now)
-		if !claimable {
+		expiredLease := task.Status == runtime.TaskStatusLeased && task.Lease.ExpiresAtMs <= now
+		if task.Status != runtime.TaskStatusPending && !expiredLease {
 			continue
 		}
+
+		maxAtt := effectiveMaxAttempts(task.MaxAttempts)
+		if task.Attempts >= maxAtt {
+			reason := task.Error
+			if expiredLease {
+				reason = "worker lease expired"
+			}
+			s.deadLetterTaskLocked(task, now, reason)
+			deadLetteredSessions = append(deadLetteredSessions, task.SessionID)
+			continue
+		}
+
+		if expiredLease {
+			task.LastErrorAtMs = now
+			if task.Error == "" {
+				task.Error = "worker lease expired"
+			}
+		}
+		task.Attempts++
 		task.Status = runtime.TaskStatusLeased
 		task.WorkerID = workerID
 		task.Lease = runtime.Lease{
-			LeaseID:     uuid.NewString(),
-			Epoch:       task.Lease.Epoch + 1,
-			ExpiresAtMs: now + leaseTTL.Milliseconds(),
+			LeaseID:         uuid.NewString(),
+			Epoch:           task.Lease.Epoch + 1,
+			ExpiresAtMs:     now + leaseTTL.Milliseconds(),
+			CancelRequested: task.CancelRequestedAtMs > 0,
 		}
 		task.UpdatedAtMs = now
 
@@ -474,6 +523,16 @@ func (s *Store) SuspendTask(_ context.Context, taskID, leaseID string, epoch int
 }
 
 func (s *Store) FailTask(_ context.Context, taskID, leaseID string, epoch int64, errMsg string, retryable bool) error {
+	var (
+		deadLetteredSession string
+		notify              func(string)
+	)
+	defer func() {
+		if notify != nil && deadLetteredSession != "" {
+			notify(deadLetteredSession)
+		}
+	}()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	task, ok := s.tasks[taskID]
@@ -485,6 +544,12 @@ func (s *Store) FailTask(_ context.Context, taskID, leaseID string, epoch int64,
 	task.LastErrorAtMs = now
 	task.UpdatedAtMs = now
 	if retryable {
+		if task.Attempts >= effectiveMaxAttempts(task.MaxAttempts) {
+			s.deadLetterTaskLocked(task, now, errMsg)
+			notify = s.onSessionUpdated
+			deadLetteredSession = task.SessionID
+			return nil
+		}
 		task.Status = runtime.TaskStatusPending
 		task.WorkerID = ""
 		task.Lease.LeaseID = ""
@@ -502,6 +567,44 @@ func (s *Store) FailTask(_ context.Context, taskID, leaseID string, epoch int64,
 		sess.UpdatedAtMs = now
 	}
 	return nil
+}
+
+func (s *Store) deadLetterTaskLocked(task *runtime.Task, now int64, reason string) {
+	maxAtt := effectiveMaxAttempts(task.MaxAttempts)
+	if reason == "" {
+		reason = "max attempts exceeded"
+	}
+	errMsg := fmt.Sprintf("task dead-lettered after %d/%d attempts: %s", task.Attempts, maxAtt, reason)
+	task.Status = runtime.TaskStatusDeadLettered
+	task.WorkerID = ""
+	task.Lease.LeaseID = ""
+	task.Lease.ExpiresAtMs = 0
+	task.LastErrorAtMs = now
+	task.Error = errMsg
+	task.UpdatedAtMs = now
+
+	if sess, ok := s.sessions[task.SessionID]; ok {
+		payload, _ := json.Marshal(runtime.TaskDeadLetteredPayload{
+			TaskID:      task.ID,
+			Attempts:    task.Attempts,
+			MaxAttempts: maxAtt,
+			Error:       errMsg,
+		})
+		sess.LastSeq++
+		ev := runtime.Event{
+			ID:        uuid.NewString(),
+			Seq:       sess.LastSeq,
+			SessionID: task.SessionID,
+			TurnID:    task.TurnID,
+			Type:      runtime.EventTypeTaskDeadLettered,
+			Payload:   payload,
+			TsMs:      now,
+		}
+		s.events[task.SessionID] = append(s.events[task.SessionID], ev)
+		sess.Status = runtime.SessionStatusIdle
+		sess.ActiveWorkerID = ""
+		sess.UpdatedAtMs = now
+	}
 }
 
 func (s *Store) finishTask(taskID, leaseID string, epoch int64, taskStatus, sessionStatus, note string) error {
