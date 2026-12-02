@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -293,6 +294,168 @@ func Run(t *testing.T, newStore Factory) {
 		}
 		if err := store.CancelTask(ctx, task2.ID); !errors.Is(err, runtime.ErrTaskTerminal) {
 			t.Fatalf("expected ErrTaskTerminal cancelling completed task, got %v", err)
+		}
+	})
+
+	t.Run("CrashLoopExceedsMaxAttemptsAndDeadLetters", func(t *testing.T) {
+		ctx := context.Background()
+		store, advance := newStore(t)
+
+		sess1, err := store.CreateSession(ctx, "agent-crash")
+		if err != nil {
+			t.Fatalf("CreateSession(1): %v", err)
+		}
+		_, _, task1, err := store.SubmitUserMessage(ctx, sess1.ID, "连续崩溃任务")
+		if err != nil {
+			t.Fatalf("SubmitUserMessage(1): %v", err)
+		}
+
+		// Exhaust all MaxAttempts (default 3) via consecutive worker crashes (lease expiry).
+		var lastAcq *runtime.AcquiredTask
+		for attempt := 1; attempt <= runtime.DefaultMaxTaskAttempts; attempt++ {
+			acq, err := store.AcquireTask(ctx, "worker-crash", 10*time.Second)
+			if err != nil || acq == nil {
+				t.Fatalf("AcquireTask attempt %d: acq=%v err=%v", attempt, acq, err)
+			}
+			if acq.Task.ID != task1.ID || acq.Task.Attempts != attempt || int(acq.Task.Lease.Epoch) != attempt {
+				t.Fatalf("unexpected acquire on attempt %d: %+v", attempt, acq.Task)
+			}
+			if attempt > 1 && acq.Task.LastErrorAtMs <= 0 {
+				t.Fatalf("expected positive LastErrorAtMs on reclaimed attempt %d: %+v", attempt, acq.Task)
+			}
+			lastAcq = acq
+			advance(15 * time.Second)
+		}
+
+		// Enqueue a second healthy session task behind task1 to ensure dead-lettering does not block the queue.
+		sess2, err := store.CreateSession(ctx, "agent-healthy")
+		if err != nil {
+			t.Fatalf("CreateSession(2): %v", err)
+		}
+		_, _, task2, err := store.SubmitUserMessage(ctx, sess2.ID, "后续健康任务")
+		if err != nil {
+			t.Fatalf("SubmitUserMessage(2): %v", err)
+		}
+
+		// Next AcquireTask must dead-letter task1 AND immediately claim task2 in the same call.
+		acqHealthy, err := store.AcquireTask(ctx, "worker-healthy", 10*time.Second)
+		if err != nil || acqHealthy == nil {
+			t.Fatalf("AcquireTask after task1 exhaustion: acq=%v err=%v", acqHealthy, err)
+		}
+		if acqHealthy.Task.ID != task2.ID || acqHealthy.Task.Attempts != 1 {
+			t.Fatalf("expected task2 to be acquired, got %+v", acqHealthy.Task)
+		}
+
+		// Verify task1 state is dead_lettered.
+		dlTask, err := store.GetTask(ctx, task1.ID)
+		if err != nil {
+			t.Fatalf("GetTask(task1): %v", err)
+		}
+		if dlTask.Status != runtime.TaskStatusDeadLettered ||
+			dlTask.Attempts != runtime.DefaultMaxTaskAttempts ||
+			dlTask.WorkerID != "" ||
+			dlTask.Lease.LeaseID != "" ||
+			dlTask.LastErrorAtMs <= 0 ||
+			!strings.Contains(dlTask.Error, "dead-lettered") {
+			t.Fatalf("unexpected dead-lettered task1: %+v", dlTask)
+		}
+
+		// Verify session1 returned to idle and appended task-dead-lettered event.
+		gotSess1, evs1, err := store.GetSession(ctx, sess1.ID)
+		if err != nil {
+			t.Fatalf("GetSession(sess1): %v", err)
+		}
+		if gotSess1.Status != runtime.SessionStatusIdle || gotSess1.ActiveWorkerID != "" || gotSess1.LastSeq != 2 || len(evs1) != 2 {
+			t.Fatalf("unexpected sess1 state after dead-letter: sess=%+v evs=%d", gotSess1, len(evs1))
+		}
+		dlEv := evs1[1]
+		if dlEv.Type != runtime.EventTypeTaskDeadLettered || dlEv.Seq != 2 {
+			t.Fatalf("unexpected dead-letter event: %+v", dlEv)
+		}
+		var dlPayload runtime.TaskDeadLetteredPayload
+		if err := json.Unmarshal(dlEv.Payload, &dlPayload); err != nil {
+			t.Fatalf("unmarshal TaskDeadLetteredPayload: %v", err)
+		}
+		if dlPayload.TaskID != task1.ID || dlPayload.Attempts != runtime.DefaultMaxTaskAttempts || dlPayload.MaxAttempts != runtime.DefaultMaxTaskAttempts || dlPayload.Error == "" {
+			t.Fatalf("unexpected dead-letter payload: %+v", dlPayload)
+		}
+		if _, err := runtime.EventToProto(dlEv); err != nil {
+			t.Fatalf("EventToProto(task-dead-lettered): %v", err)
+		}
+
+		// Zombie worker from final attempt must be fenced off.
+		if _, err := store.AppendEvents(ctx, sess1.ID, lastAcq.Task.Lease.LeaseID, lastAcq.Task.Lease.Epoch, []runtime.Event{{
+			TurnID:  task1.TurnID,
+			Type:    "assistant",
+			Payload: json.RawMessage(`{"text":"zombie"}`),
+		}}); !errors.Is(err, runtime.ErrStaleEpoch) {
+			t.Fatalf("expected ErrStaleEpoch from zombie worker after dead-letter, got %v", err)
+		}
+		if err := store.CompleteTask(ctx, task1.ID, lastAcq.Task.Lease.LeaseID, lastAcq.Task.Lease.Epoch); !errors.Is(err, runtime.ErrStaleEpoch) {
+			t.Fatalf("expected ErrStaleEpoch completing dead-lettered task, got %v", err)
+		}
+
+		// Finish task2 -> queue must now be completely empty (task1 is never scheduled again).
+		if err := store.CompleteTask(ctx, acqHealthy.Task.ID, acqHealthy.Task.Lease.LeaseID, acqHealthy.Task.Lease.Epoch); err != nil {
+			t.Fatalf("CompleteTask(task2): %v", err)
+		}
+		if none, err := store.AcquireTask(ctx, "worker-idle", 10*time.Second); err != nil || none != nil {
+			t.Fatalf("expected no claimable tasks after dead-letter, got acq=%v err=%v", none, err)
+		}
+
+		// User can submit a new message on sess1 since it returned to idle.
+		if _, _, followTask, err := store.SubmitUserMessage(ctx, sess1.ID, "死信后继续对话"); err != nil || followTask.Attempts != 0 {
+			t.Fatalf("SubmitUserMessage after dead-letter: task=%+v err=%v", followTask, err)
+		}
+	})
+
+	t.Run("RetryableFailTaskExceedsMaxAttemptsAndDeadLetters", func(t *testing.T) {
+		ctx := context.Background()
+		store, advance := newStore(t)
+
+		sess, err := store.CreateSession(ctx, "agent-retry-fail")
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		_, _, task, err := store.SubmitUserMessage(ctx, sess.ID, "429 重试耗尽")
+		if err != nil {
+			t.Fatalf("SubmitUserMessage: %v", err)
+		}
+
+		for attempt := 1; attempt <= runtime.DefaultMaxTaskAttempts; attempt++ {
+			acq, err := store.AcquireTask(ctx, "worker-r", 10*time.Second)
+			if err != nil || acq == nil {
+				t.Fatalf("AcquireTask attempt %d: acq=%v err=%v", attempt, acq, err)
+			}
+			advance(time.Second)
+			if err := store.FailTask(ctx, acq.Task.ID, acq.Task.Lease.LeaseID, acq.Task.Lease.Epoch, "429 upstream rate limited", true); err != nil {
+				t.Fatalf("FailTask attempt %d: %v", attempt, err)
+			}
+
+			got, err := store.GetTask(ctx, task.ID)
+			if err != nil {
+				t.Fatalf("GetTask attempt %d: %v", attempt, err)
+			}
+			if attempt < runtime.DefaultMaxTaskAttempts {
+				if got.Status != runtime.TaskStatusPending || got.Attempts != attempt {
+					t.Fatalf("expected pending after retryable fail %d, got %+v", attempt, got)
+				}
+			} else {
+				if got.Status != runtime.TaskStatusDeadLettered || got.Attempts != runtime.DefaultMaxTaskAttempts || !strings.Contains(got.Error, "429 upstream rate limited") {
+					t.Fatalf("expected dead_lettered on final retryable fail, got %+v", got)
+				}
+			}
+		}
+
+		gotSess, evs, err := store.GetSession(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("GetSession: %v", err)
+		}
+		if gotSess.Status != runtime.SessionStatusIdle || len(evs) != 2 || evs[1].Type != runtime.EventTypeTaskDeadLettered {
+			t.Fatalf("unexpected session/events after retryable fail dead-letter: sess=%+v evs=%+v", gotSess, evs)
+		}
+		if none, err := store.AcquireTask(ctx, "worker-r", 10*time.Second); err != nil || none != nil {
+			t.Fatalf("expected dead-lettered task not to be scheduled again, got acq=%v err=%v", none, err)
 		}
 	})
 }
