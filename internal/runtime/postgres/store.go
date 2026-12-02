@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/KailBug/Kepler/internal/runtime"
@@ -19,9 +20,11 @@ const NotifyChannel = "kepler_events"
 
 // Store implements runtime.Store backed by PostgreSQL (ACID + SKIP LOCKED + Epoch Fencing).
 type Store struct {
-	pool        *pgxpool.Pool
-	now         func() time.Time
-	maxAttempts int
+	pool             *pgxpool.Pool
+	now              func() time.Time
+	maxAttempts      int
+	mu               sync.RWMutex
+	onSessionUpdated func(sessionID string)
 }
 
 func New(pool *pgxpool.Pool) *Store {
@@ -44,6 +47,30 @@ func (s *Store) WithMaxAttempts(maxAttempts int) *Store {
 		s.maxAttempts = maxAttempts
 	}
 	return s
+}
+
+// SetOnSessionUpdated registers an optional hook invoked when background scheduling
+// transitions a session state (such as dead-lettering an expired task).
+func (s *Store) SetOnSessionUpdated(fn func(sessionID string)) {
+	s.mu.Lock()
+	s.onSessionUpdated = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) notifySessionUpdated(sessionID string) {
+	s.mu.RLock()
+	fn := s.onSessionUpdated
+	s.mu.RUnlock()
+	if fn != nil && sessionID != "" {
+		fn(sessionID)
+	}
+}
+
+func effectiveMaxAttempts(n int) int {
+	if n <= 0 {
+		return runtime.DefaultMaxTaskAttempts
+	}
+	return n
 }
 
 func (s *Store) nowMs() int64 { return s.now().UnixMilli() }
@@ -540,17 +567,38 @@ func (s *Store) CancelTask(ctx context.Context, taskID string) error {
 }
 
 // AcquireTask claims one pending or lease-expired task using FOR UPDATE SKIP LOCKED.
+// Tasks whose attempts have reached max_attempts are transitioned to dead_lettered and skipped.
 func (s *Store) AcquireTask(ctx context.Context, workerID string, leaseTTL time.Duration) (*runtime.AcquiredTask, error) {
+	for {
+		acq, deadLetterCandidate, err := s.tryAcquireOnce(ctx, workerID, leaseTTL)
+		if err != nil {
+			return nil, err
+		}
+		if deadLetterCandidate != nil {
+			transitioned, err := s.deadLetterClaimableTask(ctx, deadLetterCandidate.ID, deadLetterCandidate.SessionID)
+			if err != nil {
+				return nil, err
+			}
+			if transitioned {
+				s.notifySessionUpdated(deadLetterCandidate.SessionID)
+			}
+			continue
+		}
+		return acq, nil
+	}
+}
+
+func (s *Store) tryAcquireOnce(ctx context.Context, workerID string, leaseTTL time.Duration) (*runtime.AcquiredTask, *runtime.Task, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback(ctx)
 
 	now := s.nowMs()
 	var task runtime.Task
 	err = tx.QueryRow(ctx, `
-		SELECT id, session_id, turn_id, agent_id, lease_epoch,
+		SELECT id, session_id, turn_id, agent_id, status, lease_epoch,
 		       attempts, max_attempts, last_error_at_ms, cancel_requested_at_ms,
 		       traceparent, error, created_at_ms
 		FROM tasks
@@ -560,47 +608,124 @@ func (s *Store) AcquireTask(ctx context.Context, workerID string, leaseTTL time.
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
 	`, runtime.TaskStatusPending, runtime.TaskStatusLeased, now).Scan(
-		&task.ID, &task.SessionID, &task.TurnID, &task.AgentID, &task.Lease.Epoch,
+		&task.ID, &task.SessionID, &task.TurnID, &task.AgentID, &task.Status, &task.Lease.Epoch,
 		&task.Attempts, &task.MaxAttempts, &task.LastErrorAtMs, &task.CancelRequestedAtMs,
 		&task.Traceparent, &task.Error, &task.CreatedAtMs,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
+	maxAtt := effectiveMaxAttempts(task.MaxAttempts)
+	if task.Attempts >= maxAtt {
+		return nil, &task, nil
+	}
+
+	expiredLease := task.Status == runtime.TaskStatusLeased
+	if expiredLease {
+		task.LastErrorAtMs = now
+		if task.Error == "" {
+			task.Error = "worker lease expired"
+		}
+	}
+
+	task.Attempts++
 	task.Status = runtime.TaskStatusLeased
 	task.WorkerID = workerID
 	task.Lease.LeaseID = uuid.NewString()
 	task.Lease.Epoch++
 	task.Lease.ExpiresAtMs = now + leaseTTL.Milliseconds()
+	task.Lease.CancelRequested = task.CancelRequestedAtMs > 0
 	task.UpdatedAtMs = now
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE tasks
-		SET status = $1, worker_id = $2, lease_id = $3, lease_epoch = $4, lease_expires_at_ms = $5, updated_at_ms = $6
-		WHERE id = $7
-	`, task.Status, task.WorkerID, task.Lease.LeaseID, task.Lease.Epoch, task.Lease.ExpiresAtMs, now, task.ID); err != nil {
-		return nil, err
+		SET status = $1, worker_id = $2, lease_id = $3, lease_epoch = $4, lease_expires_at_ms = $5,
+		    attempts = $6, last_error_at_ms = $7, error = $8, updated_at_ms = $9
+		WHERE id = $10
+	`, task.Status, task.WorkerID, task.Lease.LeaseID, task.Lease.Epoch, task.Lease.ExpiresAtMs,
+		task.Attempts, task.LastErrorAtMs, task.Error, now, task.ID); err != nil {
+		return nil, nil, err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE sessions
 		SET status = $1, active_worker_id = $2, lease_epoch = $3, updated_at_ms = $4
 		WHERE id = $5
 	`, runtime.SessionStatusRunning, workerID, task.Lease.Epoch, now, task.SessionID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	evs, err := queryEvents(ctx, tx, task.SessionID, 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &runtime.AcquiredTask{Task: task, Events: evs}, nil
+	return &runtime.AcquiredTask{Task: task, Events: evs}, nil, nil
+}
+
+// deadLetterClaimableTask locks sessions -> tasks in canonical order and transitions an exhausted
+// task to dead_lettered while appending a task-dead-lettered event and returning session to idle.
+func (s *Store) deadLetterClaimableTask(ctx context.Context, taskID, sessionID string) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+
+	var lastSeq int64
+	err = tx.QueryRow(ctx, `SELECT last_seq FROM sessions WHERE id = $1 FOR UPDATE`, sessionID).Scan(&lastSeq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	now := s.nowMs()
+	var (
+		turnID      string
+		status      string
+		attempts    int
+		maxAttempts int
+		prevErr     string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT turn_id, status, attempts, max_attempts, error
+		FROM tasks
+		WHERE id = $1
+		  AND (status = $2 OR (status = $3 AND lease_expires_at_ms <= $4))
+		FOR UPDATE
+	`, taskID, runtime.TaskStatusPending, runtime.TaskStatusLeased, now).Scan(
+		&turnID, &status, &attempts, &maxAttempts, &prevErr,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	maxAtt := effectiveMaxAttempts(maxAttempts)
+	if attempts < maxAtt {
+		return false, nil
+	}
+
+	reason := prevErr
+	if status == runtime.TaskStatusLeased {
+		reason = "worker lease expired"
+	}
+	if err := writeDeadLetterTx(ctx, tx, taskID, sessionID, turnID, lastSeq, attempts, maxAtt, now, reason); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) RenewLease(ctx context.Context, taskID, leaseID string, epoch int64, leaseTTL time.Duration) (runtime.Lease, error) {
@@ -705,20 +830,59 @@ func (s *Store) FailTask(ctx context.Context, taskID, leaseID string, epoch int6
 	}
 	defer tx.Rollback(ctx)
 
+	var (
+		sessionID string
+		lastSeq   int64
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT id, last_seq FROM sessions
+		WHERE id = (SELECT session_id FROM tasks WHERE id = $1)
+		FOR UPDATE
+	`, taskID).Scan(&sessionID, &lastSeq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return runtime.ErrStaleEpoch
+	}
+	if err != nil {
+		return err
+	}
+
+	var (
+		turnID      string
+		attempts    int
+		maxAttempts int
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT turn_id, attempts, max_attempts
+		FROM tasks
+		WHERE id = $1 AND status = $2 AND lease_id = $3 AND lease_epoch = $4
+		FOR UPDATE
+	`, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&turnID, &attempts, &maxAttempts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return runtime.ErrStaleEpoch
+	}
+	if err != nil {
+		return err
+	}
+
 	now := s.nowMs()
-	var sessionID string
 	if retryable {
-		err = tx.QueryRow(ctx, `
+		maxAtt := effectiveMaxAttempts(maxAttempts)
+		if attempts >= maxAtt {
+			if err := writeDeadLetterTx(ctx, tx, taskID, sessionID, turnID, lastSeq, attempts, maxAtt, now, errMsg); err != nil {
+				return err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return err
+			}
+			s.notifySessionUpdated(sessionID)
+			return nil
+		}
+		if _, err := tx.Exec(ctx, `
 			UPDATE tasks
 			SET status = $1, worker_id = '', lease_id = '', lease_expires_at_ms = 0,
 			    error = $2, last_error_at_ms = $3, updated_at_ms = $3
-			WHERE id = $4 AND status = $5 AND lease_id = $6 AND lease_epoch = $7
-			RETURNING session_id
-		`, runtime.TaskStatusPending, errMsg, now, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&sessionID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return runtime.ErrStaleEpoch
-		}
-		if err != nil {
+			WHERE id = $4
+		`, runtime.TaskStatusPending, errMsg, now, taskID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
@@ -729,16 +893,11 @@ func (s *Store) FailTask(ctx context.Context, taskID, leaseID string, epoch int6
 		return tx.Commit(ctx)
 	}
 
-	err = tx.QueryRow(ctx, `
+	if _, err := tx.Exec(ctx, `
 		UPDATE tasks
 		SET status = $1, error = $2, last_error_at_ms = $3, updated_at_ms = $3
-		WHERE id = $4 AND status = $5 AND lease_id = $6 AND lease_epoch = $7
-		RETURNING session_id
-	`, runtime.TaskStatusFailed, errMsg, now, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&sessionID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return runtime.ErrStaleEpoch
-	}
-	if err != nil {
+		WHERE id = $4
+	`, runtime.TaskStatusFailed, errMsg, now, taskID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -747,6 +906,54 @@ func (s *Store) FailTask(ctx context.Context, taskID, leaseID string, epoch int6
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func writeDeadLetterTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	taskID, sessionID, turnID string,
+	lastSeq int64,
+	attempts, maxAtt int,
+	now int64,
+	reason string,
+) error {
+	if reason == "" {
+		reason = "max attempts exceeded"
+	}
+	errMsg := fmt.Sprintf("task dead-lettered after %d/%d attempts: %s", attempts, maxAtt, reason)
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE tasks
+		SET status = $1, worker_id = '', lease_id = '', lease_expires_at_ms = 0,
+		    last_error_at_ms = $2, error = $3, updated_at_ms = $2
+		WHERE id = $4
+	`, runtime.TaskStatusDeadLettered, now, errMsg, taskID); err != nil {
+		return err
+	}
+
+	payload, err := json.Marshal(runtime.TaskDeadLetteredPayload{
+		TaskID:      taskID,
+		Attempts:    attempts,
+		MaxAttempts: maxAtt,
+		Error:       errMsg,
+	})
+	if err != nil {
+		return err
+	}
+	seq := lastSeq + 1
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO events (id, session_id, seq, turn_id, type, payload, ts_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, uuid.NewString(), sessionID, seq, turnID, runtime.EventTypeTaskDeadLettered, payload, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE sessions SET status = $1, active_worker_id = '', last_seq = $2, updated_at_ms = $3
+		WHERE id = $4
+	`, runtime.SessionStatusIdle, seq, now, sessionID); err != nil {
+		return err
+	}
+	return notifyEvents(ctx, tx, sessionID, seq)
 }
 
 func (s *Store) finishTask(ctx context.Context, taskID, leaseID string, epoch int64, taskStatus, sessionStatus, note string) error {
