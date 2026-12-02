@@ -31,6 +31,8 @@ const (
 	TaskStatusCancelled    = "cancelled"
 	TaskStatusDeadLettered = "dead_lettered"
 
+	EventTypeTaskDeadLettered = "task-dead-lettered"
+
 	DefaultMaxTaskAttempts = 3
 )
 
@@ -67,6 +69,14 @@ type Event struct {
 	Type      string          `json:"type"`
 	Payload   json.RawMessage `json:"payload"`
 	TsMs      int64           `json:"tsMs"`
+}
+
+// TaskDeadLetteredPayload is the JSON payload persisted for EventTypeTaskDeadLettered events.
+type TaskDeadLetteredPayload struct {
+	TaskID      string `json:"taskId"`
+	Attempts    int    `json:"attempts"`
+	MaxAttempts int    `json:"maxAttempts"`
+	Error       string `json:"error"`
 }
 
 // Lease represents a fencing token granted to a worker for a task.
