@@ -148,6 +148,21 @@ func EventToProto(ev Event) (*keplerv1.SessionEvent, error) {
 				Error:  p.Error,
 			},
 		}
+	case EventTypeTaskDeadLettered:
+		var p TaskDeadLetteredPayload
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			return nil, fmt.Errorf("decode task-dead-lettered payload: %w", err)
+		}
+		errMsg := p.Error
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("task %s dead-lettered after %d/%d attempts", p.TaskID, p.Attempts, p.MaxAttempts)
+		}
+		out.Payload = &keplerv1.SessionEvent_TurnEnded{
+			TurnEnded: &keplerv1.TurnEndedEvent{
+				Status: keplerv1.TurnStatus_TURN_STATUS_FAILED,
+				Error:  errMsg,
+			},
+		}
 	default:
 		return nil, fmt.Errorf("unknown event type %q", ev.Type)
 	}
