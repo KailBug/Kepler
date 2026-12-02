@@ -54,6 +54,11 @@ func NewWorkerService(store Store, opts WorkerServiceOptions) *WorkerService {
 	if pollInterval <= 0 {
 		pollInterval = defaultPollInterval
 	}
+	if opts.Broadcaster != nil {
+		if hook, ok := store.(interface{ SetOnSessionUpdated(func(string)) }); ok {
+			hook.SetOnSessionUpdated(opts.Broadcaster.Notify)
+		}
+	}
 	return &WorkerService{
 		store:            store,
 		leaseTTL:         leaseTTL,
@@ -257,6 +262,9 @@ func (w *WorkerService) FailTask(ctx context.Context, req *keplerv1.FailTaskRequ
 		return nil, mapStoreError(err)
 	}
 	w.notifyTaskFinished(req.GetTaskId())
+	if req.GetRetryable() {
+		w.NotifyNewTask()
+	}
 	return &keplerv1.FailTaskResponse{}, nil
 }
 
