@@ -316,6 +316,7 @@ func (f *FaultInjector) Respond(ctx context.Context, req ChatCompletionRequest, 
 	if dropStream {
 		if req.Stream {
 			plan.DropAfterChunks = eff.DropAfterChunks
+			plan.InjectedFault = FaultDropStream
 		} else {
 			return ResponsePlan{}, &HTTPError{
 				Status:  http.StatusBadGateway,
@@ -327,6 +328,7 @@ func (f *FaultInjector) Respond(ctx context.Context, req ChatCompletionRequest, 
 	}
 	if malformedJSON {
 		plan.MalformedJSON = true
+		plan.InjectedFault = FaultMalformedJSON
 	}
 	if truncateArgs {
 		if len(plan.ToolCalls) == 0 && forcedTruncate {
@@ -341,6 +343,9 @@ func (f *FaultInjector) Respond(ctx context.Context, req ChatCompletionRequest, 
 		}
 		for i := range plan.ToolCalls {
 			plan.ToolCalls[i].Function.Arguments = truncateJSON(plan.ToolCalls[i].Function.Arguments)
+		}
+		if len(plan.ToolCalls) > 0 && plan.InjectedFault == "" {
+			plan.InjectedFault = FaultTruncateToolArgs
 		}
 	}
 	return plan, nil
