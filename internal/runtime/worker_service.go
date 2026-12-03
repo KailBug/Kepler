@@ -109,7 +109,11 @@ func (w *WorkerService) Heartbeat(ctx context.Context, req *keplerv1.HeartbeatRe
 	if err := w.store.HeartbeatWorker(ctx, req.GetWorkerId(), req.GetActiveTasks()); err != nil {
 		return nil, mapStoreError(err)
 	}
-	return &keplerv1.HeartbeatResponse{}, nil
+	cancelTaskIDs, err := w.store.ListCancelledTasks(ctx, req.GetWorkerId())
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	return &keplerv1.HeartbeatResponse{CancelTaskIds: cancelTaskIDs}, nil
 }
 
 func (w *WorkerService) AcquireTask(ctx context.Context, req *keplerv1.AcquireTaskRequest) (*keplerv1.AcquireTaskResponse, error) {
@@ -192,7 +196,10 @@ func (w *WorkerService) RenewLease(ctx context.Context, req *keplerv1.RenewLease
 	if err != nil {
 		return nil, mapStoreError(err)
 	}
-	return &keplerv1.RenewLeaseResponse{Lease: LeaseToProto(lease)}, nil
+	return &keplerv1.RenewLeaseResponse{
+		Lease:           LeaseToProto(lease),
+		CancelRequested: lease.CancelRequested,
+	}, nil
 }
 
 func (w *WorkerService) AppendEvents(ctx context.Context, req *keplerv1.AppendEventsRequest) (*keplerv1.AppendEventsResponse, error) {
