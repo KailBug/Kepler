@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/KailBug/Kepler/internal/controlplane"
 	"github.com/KailBug/Kepler/internal/sandbox"
@@ -27,13 +28,16 @@ type ModuleOptions struct {
 	SandboxRuntime string                    // "runc" | "runsc"
 	SandboxImage   string                    // default "python:3.12-alpine"
 	ProxyTargets   string                    // optional JSON array of CredentialBinding
+	IdempotencyTTL time.Duration             // optional override for in_progress lock TTL
+	ReapInterval   time.Duration             // optional override for hanging lock reaper interval
 }
 
 // Module adapts Gateway into a lifecycle-managed keplerd module (implements module.Module).
 type Module struct {
-	opts    ModuleOptions
-	logger  *slog.Logger
-	gateway *Gateway
+	opts       ModuleOptions
+	logger     *slog.Logger
+	gateway    *Gateway
+	stopReaper func()
 }
 
 func NewModule(opts ModuleOptions) *Module {
@@ -61,14 +65,14 @@ func (m *Module) Start(ctx context.Context) error {
 			pool = m.opts.PoolProvider()
 		}
 		if pool != nil {
-			pgStore := NewPostgresStore(pool)
+			pgStore := NewPostgresStore(pool).WithLeaseTTL(m.opts.IdempotencyTTL)
 			if err := pgStore.Migrate(ctx); err != nil {
 				return fmt.Errorf("migrate gateway postgres tables: %w", err)
 			}
 			store = pgStore
 			backend = "postgres"
 		} else {
-			store = NewMemoryStore()
+			store = NewMemoryStore().WithLeaseTTL(m.opts.IdempotencyTTL)
 			backend = "memory"
 		}
 	}
@@ -133,6 +137,7 @@ func (m *Module) Start(ctx context.Context) error {
 	}
 
 	m.gateway = gw
+	m.stopReaper = gw.StartReaper(context.Background(), m.opts.ReapInterval, m.logger)
 	toolNames := make([]string, 0, len(gw.ListTools()))
 	for _, t := range gw.ListTools() {
 		toolNames = append(toolNames, t.Name)
@@ -146,5 +151,9 @@ func (m *Module) Start(ctx context.Context) error {
 }
 
 func (m *Module) Stop(_ context.Context) error {
+	if m.stopReaper != nil {
+		m.stopReaper()
+		m.stopReaper = nil
+	}
 	return nil
 }
