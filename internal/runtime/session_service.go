@@ -156,6 +156,19 @@ func (s *SessionService) CancelSession(ctx context.Context, req *keplerv1.Cancel
 	return &keplerv1.CancelSessionResponse{}, nil
 }
 
+func (s *SessionService) CancelTask(ctx context.Context, req *keplerv1.CancelTaskRequest) (*keplerv1.CancelTaskResponse, error) {
+	if req.GetTaskId() == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, "task_id is required")
+	}
+	if err := s.store.CancelTask(ctx, req.GetTaskId()); err != nil {
+		return nil, mapStoreError(err)
+	}
+	if task, err := s.store.GetTask(ctx, req.GetTaskId()); err == nil && task.SessionID != "" {
+		s.broadcaster.Notify(task.SessionID)
+	}
+	return &keplerv1.CancelTaskResponse{}, nil
+}
+
 func (s *SessionService) StreamEvents(ctx context.Context, req *keplerv1.StreamEventsRequest, stream keplerv1connect.SessionServiceStreamEventsServerStream) error {
 	sessionID := req.GetSessionId()
 	if sessionID == "" {
