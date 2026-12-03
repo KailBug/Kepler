@@ -62,7 +62,10 @@ message HeartbeatRequest {
   int32 active_tasks = 2;
 }
 
-message HeartbeatResponse {}
+message HeartbeatResponse {
+  // 已被取消、需要该 Worker 立即中止执行的任务 ID 列表
+  repeated string cancel_task_ids = 1;
+}
 
 message AcquireTaskRequest {
   string worker_id = 1;
@@ -84,6 +87,8 @@ message RenewLeaseRequest {
 
 message RenewLeaseResponse {
   Lease lease = 1;
+  // 当任务或所属会话已被取消时为 true，Worker 收到后应立即触发 AbortController 中止执行
+  bool cancel_requested = 2;
 }
 
 message AppendEventsRequest {
@@ -136,6 +141,7 @@ service SessionService {
   rpc ResolveApproval(ResolveApprovalRequest) returns (ResolveApprovalResponse);
   rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse);
   rpc CancelSession(CancelSessionRequest) returns (CancelSessionResponse);
+  rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
   rpc StreamEvents(StreamEventsRequest) returns (stream StreamEventsResponse);
 }
 
@@ -191,9 +197,17 @@ message ResumeSessionResponse {}
 
 message CancelSessionRequest {
   string session_id = 1;
+  string reason = 2;
 }
 
 message CancelSessionResponse {}
+
+message CancelTaskRequest {
+  string task_id = 1;
+  string reason = 2;
+}
+
+message CancelTaskResponse {}
 
 message StreamEventsRequest {
   string session_id = 1;
