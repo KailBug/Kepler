@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/kepler-mockllm ./cmd/kepler-mockllm
+COPY internal/mockllm ./internal/mockllm
+COPY internal/telemetry ./internal/telemetry
+
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/kepler-mockllm ./cmd/kepler-mockllm
+
+FROM alpine:latest
+RUN apk add --no-cache ca-certificates wget
+COPY --from=builder /out/kepler-mockllm /usr/local/bin/kepler-mockllm
+COPY deploy/mockllm /etc/kepler/mockllm
+
+EXPOSE 18090
+ENV KEPLER_MOCKLLM_ADDR=0.0.0.0:18090 \
+    KEPLER_MOCKLLM_SCENARIOS=/etc/kepler/mockllm \
+    KEPLER_MOCKLLM_SEED=42
+
+ENTRYPOINT ["/usr/local/bin/kepler-mockllm"]
