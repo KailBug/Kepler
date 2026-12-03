@@ -80,7 +80,7 @@ func NewServer(opts Options) *Server {
 	if chunkSize <= 0 {
 		chunkSize = DefaultChunkSize
 	}
-	models := opts.Models
+	models := append([]string(nil), opts.Models...)
 	if len(models) == 0 {
 		models = append([]string(nil), DefaultModels...)
 	}
@@ -93,6 +93,14 @@ func NewServer(opts Options) *Server {
 		responder = EchoResponder{
 			ChunkSize:  chunkSize,
 			ChunkDelay: opts.DefaultChunkDelay,
+		}
+	}
+	if provider, ok := responder.(interface{ ModelIDs() []string }); ok {
+		for _, id := range provider.ModelIDs() {
+			if _, exists := modelSet[id]; !exists {
+				modelSet[id] = struct{}{}
+				models = append(models, id)
+			}
 		}
 	}
 
@@ -169,9 +177,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /models", s.handleListModels)
 	s.mux.HandleFunc("GET /v1/models/{id}", s.handleGetModel)
 	s.mux.HandleFunc("GET /models/{id}", s.handleGetModel)
+	s.mux.HandleFunc("GET /v1/scenarios", s.handleListScenarios)
 
 	s.mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
 	s.mux.HandleFunc("POST /chat/completions", s.handleChatCompletions)
+}
+
+func (s *Server) handleListScenarios(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAuth(w, r) {
+		return
+	}
+	summaries := []ScenarioSummary{}
+	if provider, ok := s.responder.(interface{ Summaries() []ScenarioSummary }); ok {
+		summaries = provider.Summaries()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"scenarios": summaries})
 }
 
 func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request) bool {
