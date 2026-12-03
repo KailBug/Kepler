@@ -341,7 +341,9 @@ func (x *HeartbeatRequest) GetActiveTasks() int32 {
 }
 
 type HeartbeatResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 已被取消、需要该 Worker 立即中止执行的任务 ID 列表
+	CancelTaskIds []string `protobuf:"bytes,1,rep,name=cancel_task_ids,json=cancelTaskIds,proto3" json:"cancel_task_ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -374,6 +376,13 @@ func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
 	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *HeartbeatResponse) GetCancelTaskIds() []string {
+	if x != nil {
+		return x.CancelTaskIds
+	}
+	return nil
 }
 
 type AcquireTaskRequest struct {
@@ -543,10 +552,12 @@ func (x *RenewLeaseRequest) GetEpoch() int64 {
 }
 
 type RenewLeaseResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Lease         *Lease                 `protobuf:"bytes,1,opt,name=lease,proto3" json:"lease,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Lease *Lease                 `protobuf:"bytes,1,opt,name=lease,proto3" json:"lease,omitempty"`
+	// 当任务或所属会话已被取消时为 true，Worker 收到后应立即触发 AbortController 中止执行
+	CancelRequested bool `protobuf:"varint,2,opt,name=cancel_requested,json=cancelRequested,proto3" json:"cancel_requested,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *RenewLeaseResponse) Reset() {
@@ -584,6 +595,13 @@ func (x *RenewLeaseResponse) GetLease() *Lease {
 		return x.Lease
 	}
 	return nil
+}
+
+func (x *RenewLeaseResponse) GetCancelRequested() bool {
+	if x != nil {
+		return x.CancelRequested
+	}
+	return false
 }
 
 type AppendEventsRequest struct {
@@ -1573,6 +1591,7 @@ func (*ResumeSessionResponse) Descriptor() ([]byte, []int) {
 type CancelSessionRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1614,6 +1633,13 @@ func (x *CancelSessionRequest) GetSessionId() string {
 	return ""
 }
 
+func (x *CancelSessionRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 type CancelSessionResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -1650,6 +1676,94 @@ func (*CancelSessionResponse) Descriptor() ([]byte, []int) {
 	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{31}
 }
 
+type CancelTaskRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelTaskRequest) Reset() {
+	*x = CancelTaskRequest{}
+	mi := &file_kepler_v1_runtime_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelTaskRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelTaskRequest) ProtoMessage() {}
+
+func (x *CancelTaskRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_kepler_v1_runtime_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelTaskRequest.ProtoReflect.Descriptor instead.
+func (*CancelTaskRequest) Descriptor() ([]byte, []int) {
+	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *CancelTaskRequest) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *CancelTaskRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type CancelTaskResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelTaskResponse) Reset() {
+	*x = CancelTaskResponse{}
+	mi := &file_kepler_v1_runtime_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelTaskResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelTaskResponse) ProtoMessage() {}
+
+func (x *CancelTaskResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_kepler_v1_runtime_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelTaskResponse.ProtoReflect.Descriptor instead.
+func (*CancelTaskResponse) Descriptor() ([]byte, []int) {
+	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{33}
+}
+
 type StreamEventsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -1660,7 +1774,7 @@ type StreamEventsRequest struct {
 
 func (x *StreamEventsRequest) Reset() {
 	*x = StreamEventsRequest{}
-	mi := &file_kepler_v1_runtime_proto_msgTypes[32]
+	mi := &file_kepler_v1_runtime_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1672,7 +1786,7 @@ func (x *StreamEventsRequest) String() string {
 func (*StreamEventsRequest) ProtoMessage() {}
 
 func (x *StreamEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kepler_v1_runtime_proto_msgTypes[32]
+	mi := &file_kepler_v1_runtime_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1685,7 +1799,7 @@ func (x *StreamEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamEventsRequest.ProtoReflect.Descriptor instead.
 func (*StreamEventsRequest) Descriptor() ([]byte, []int) {
-	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{32}
+	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *StreamEventsRequest) GetSessionId() string {
@@ -1712,7 +1826,7 @@ type DeltaFrame struct {
 
 func (x *DeltaFrame) Reset() {
 	*x = DeltaFrame{}
-	mi := &file_kepler_v1_runtime_proto_msgTypes[33]
+	mi := &file_kepler_v1_runtime_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1724,7 +1838,7 @@ func (x *DeltaFrame) String() string {
 func (*DeltaFrame) ProtoMessage() {}
 
 func (x *DeltaFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_kepler_v1_runtime_proto_msgTypes[33]
+	mi := &file_kepler_v1_runtime_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1737,7 +1851,7 @@ func (x *DeltaFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeltaFrame.ProtoReflect.Descriptor instead.
 func (*DeltaFrame) Descriptor() ([]byte, []int) {
-	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{33}
+	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *DeltaFrame) GetTurnId() string {
@@ -1764,7 +1878,7 @@ type StatusFrame struct {
 
 func (x *StatusFrame) Reset() {
 	*x = StatusFrame{}
-	mi := &file_kepler_v1_runtime_proto_msgTypes[34]
+	mi := &file_kepler_v1_runtime_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1776,7 +1890,7 @@ func (x *StatusFrame) String() string {
 func (*StatusFrame) ProtoMessage() {}
 
 func (x *StatusFrame) ProtoReflect() protoreflect.Message {
-	mi := &file_kepler_v1_runtime_proto_msgTypes[34]
+	mi := &file_kepler_v1_runtime_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1789,7 +1903,7 @@ func (x *StatusFrame) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusFrame.ProtoReflect.Descriptor instead.
 func (*StatusFrame) Descriptor() ([]byte, []int) {
-	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{34}
+	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *StatusFrame) GetStatus() SessionStatus {
@@ -1820,7 +1934,7 @@ type StreamEventsResponse struct {
 
 func (x *StreamEventsResponse) Reset() {
 	*x = StreamEventsResponse{}
-	mi := &file_kepler_v1_runtime_proto_msgTypes[35]
+	mi := &file_kepler_v1_runtime_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1832,7 +1946,7 @@ func (x *StreamEventsResponse) String() string {
 func (*StreamEventsResponse) ProtoMessage() {}
 
 func (x *StreamEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kepler_v1_runtime_proto_msgTypes[35]
+	mi := &file_kepler_v1_runtime_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1845,7 +1959,7 @@ func (x *StreamEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamEventsResponse.ProtoReflect.Descriptor instead.
 func (*StreamEventsResponse) Descriptor() ([]byte, []int) {
-	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{35}
+	return file_kepler_v1_runtime_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *StreamEventsResponse) GetFrame() isStreamEventsResponse_Frame {
@@ -1932,8 +2046,9 @@ const file_kepler_v1_runtime_proto_rawDesc = "" +
 	"\x15heartbeat_interval_ms\x18\x01 \x01(\x03R\x13heartbeatIntervalMs\"R\n" +
 	"\x10HeartbeatRequest\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12!\n" +
-	"\factive_tasks\x18\x02 \x01(\x05R\vactiveTasks\"\x13\n" +
-	"\x11HeartbeatResponse\"}\n" +
+	"\factive_tasks\x18\x02 \x01(\x05R\vactiveTasks\";\n" +
+	"\x11HeartbeatResponse\x12&\n" +
+	"\x0fcancel_task_ids\x18\x01 \x03(\tR\rcancelTaskIds\"}\n" +
 	"\x12AcquireTaskRequest\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12\"\n" +
 	"\fcapabilities\x18\x02 \x03(\tR\fcapabilities\x12&\n" +
@@ -1943,9 +2058,10 @@ const file_kepler_v1_runtime_proto_rawDesc = "" +
 	"\x11RenewLeaseRequest\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x19\n" +
 	"\blease_id\x18\x02 \x01(\tR\aleaseId\x12\x14\n" +
-	"\x05epoch\x18\x03 \x01(\x03R\x05epoch\"<\n" +
+	"\x05epoch\x18\x03 \x01(\x03R\x05epoch\"g\n" +
 	"\x12RenewLeaseResponse\x12&\n" +
-	"\x05lease\x18\x01 \x01(\v2\x10.kepler.v1.LeaseR\x05lease\"\x96\x01\n" +
+	"\x05lease\x18\x01 \x01(\v2\x10.kepler.v1.LeaseR\x05lease\x12)\n" +
+	"\x10cancel_requested\x18\x02 \x01(\bR\x0fcancelRequested\"\x96\x01\n" +
 	"\x13AppendEventsRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x19\n" +
@@ -2004,11 +2120,16 @@ const file_kepler_v1_runtime_proto_rawDesc = "" +
 	"\x14ResumeSessionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"\x17\n" +
-	"\x15ResumeSessionResponse\"5\n" +
+	"\x15ResumeSessionResponse\"M\n" +
 	"\x14CancelSessionRequest\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"\x17\n" +
-	"\x15CancelSessionResponse\"Q\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x17\n" +
+	"\x15CancelSessionResponse\"D\n" +
+	"\x11CancelTaskRequest\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x14\n" +
+	"\x12CancelTaskResponse\"Q\n" +
 	"\x13StreamEventsRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -2034,7 +2155,7 @@ const file_kepler_v1_runtime_proto_rawDesc = "" +
 	"\fAppendEvents\x12\x1e.kepler.v1.AppendEventsRequest\x1a\x1f.kepler.v1.AppendEventsResponse\x12O\n" +
 	"\fCompleteTask\x12\x1e.kepler.v1.CompleteTaskRequest\x1a\x1f.kepler.v1.CompleteTaskResponse\x12L\n" +
 	"\vSuspendTask\x12\x1d.kepler.v1.SuspendTaskRequest\x1a\x1e.kepler.v1.SuspendTaskResponse\x12C\n" +
-	"\bFailTask\x12\x1a.kepler.v1.FailTaskRequest\x1a\x1b.kepler.v1.FailTaskResponse2\xa3\x05\n" +
+	"\bFailTask\x12\x1a.kepler.v1.FailTaskRequest\x1a\x1b.kepler.v1.FailTaskResponse2\xee\x05\n" +
 	"\x0eSessionService\x12R\n" +
 	"\rCreateSession\x12\x1f.kepler.v1.CreateSessionRequest\x1a .kepler.v1.CreateSessionResponse\x12O\n" +
 	"\fListSessions\x12\x1e.kepler.v1.ListSessionsRequest\x1a\x1f.kepler.v1.ListSessionsResponse\x12I\n" +
@@ -2043,7 +2164,9 @@ const file_kepler_v1_runtime_proto_rawDesc = "" +
 	"\vSendMessage\x12\x1d.kepler.v1.SendMessageRequest\x1a\x1e.kepler.v1.SendMessageResponse\x12X\n" +
 	"\x0fResolveApproval\x12!.kepler.v1.ResolveApprovalRequest\x1a\".kepler.v1.ResolveApprovalResponse\x12R\n" +
 	"\rResumeSession\x12\x1f.kepler.v1.ResumeSessionRequest\x1a .kepler.v1.ResumeSessionResponse\x12R\n" +
-	"\rCancelSession\x12\x1f.kepler.v1.CancelSessionRequest\x1a .kepler.v1.CancelSessionResponse\x12Q\n" +
+	"\rCancelSession\x12\x1f.kepler.v1.CancelSessionRequest\x1a .kepler.v1.CancelSessionResponse\x12I\n" +
+	"\n" +
+	"CancelTask\x12\x1c.kepler.v1.CancelTaskRequest\x1a\x1d.kepler.v1.CancelTaskResponse\x12Q\n" +
 	"\fStreamEvents\x12\x1e.kepler.v1.StreamEventsRequest\x1a\x1f.kepler.v1.StreamEventsResponse0\x01B\x97\x01\n" +
 	"\rcom.kepler.v1B\fRuntimeProtoP\x01Z3github.com/KailBug/Kepler/gen/go/kepler/v1;keplerv1\xa2\x02\x03KXX\xaa\x02\tKepler.V1\xca\x02\tKepler\\V1\xe2\x02\x15Kepler\\V1\\GPBMetadata\xea\x02\n" +
 	"Kepler::V1b\x06proto3"
@@ -2060,7 +2183,7 @@ func file_kepler_v1_runtime_proto_rawDescGZIP() []byte {
 	return file_kepler_v1_runtime_proto_rawDescData
 }
 
-var file_kepler_v1_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_kepler_v1_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
 var file_kepler_v1_runtime_proto_goTypes = []any{
 	(*Lease)(nil),                   // 0: kepler.v1.Lease
 	(*WorkerTask)(nil),              // 1: kepler.v1.WorkerTask
@@ -2094,28 +2217,30 @@ var file_kepler_v1_runtime_proto_goTypes = []any{
 	(*ResumeSessionResponse)(nil),   // 29: kepler.v1.ResumeSessionResponse
 	(*CancelSessionRequest)(nil),    // 30: kepler.v1.CancelSessionRequest
 	(*CancelSessionResponse)(nil),   // 31: kepler.v1.CancelSessionResponse
-	(*StreamEventsRequest)(nil),     // 32: kepler.v1.StreamEventsRequest
-	(*DeltaFrame)(nil),              // 33: kepler.v1.DeltaFrame
-	(*StatusFrame)(nil),             // 34: kepler.v1.StatusFrame
-	(*StreamEventsResponse)(nil),    // 35: kepler.v1.StreamEventsResponse
-	(*SessionEvent)(nil),            // 36: kepler.v1.SessionEvent
-	(*SessionInfo)(nil),             // 37: kepler.v1.SessionInfo
-	(SessionStatus)(0),              // 38: kepler.v1.SessionStatus
+	(*CancelTaskRequest)(nil),       // 32: kepler.v1.CancelTaskRequest
+	(*CancelTaskResponse)(nil),      // 33: kepler.v1.CancelTaskResponse
+	(*StreamEventsRequest)(nil),     // 34: kepler.v1.StreamEventsRequest
+	(*DeltaFrame)(nil),              // 35: kepler.v1.DeltaFrame
+	(*StatusFrame)(nil),             // 36: kepler.v1.StatusFrame
+	(*StreamEventsResponse)(nil),    // 37: kepler.v1.StreamEventsResponse
+	(*SessionEvent)(nil),            // 38: kepler.v1.SessionEvent
+	(*SessionInfo)(nil),             // 39: kepler.v1.SessionInfo
+	(SessionStatus)(0),              // 40: kepler.v1.SessionStatus
 }
 var file_kepler_v1_runtime_proto_depIdxs = []int32{
 	0,  // 0: kepler.v1.WorkerTask.lease:type_name -> kepler.v1.Lease
-	36, // 1: kepler.v1.WorkerTask.events:type_name -> kepler.v1.SessionEvent
+	38, // 1: kepler.v1.WorkerTask.events:type_name -> kepler.v1.SessionEvent
 	1,  // 2: kepler.v1.AcquireTaskResponse.task:type_name -> kepler.v1.WorkerTask
 	0,  // 3: kepler.v1.RenewLeaseResponse.lease:type_name -> kepler.v1.Lease
-	36, // 4: kepler.v1.AppendEventsRequest.events:type_name -> kepler.v1.SessionEvent
-	37, // 5: kepler.v1.CreateSessionResponse.session:type_name -> kepler.v1.SessionInfo
-	37, // 6: kepler.v1.ListSessionsResponse.sessions:type_name -> kepler.v1.SessionInfo
-	37, // 7: kepler.v1.GetSessionResponse.session:type_name -> kepler.v1.SessionInfo
-	36, // 8: kepler.v1.GetSessionResponse.events:type_name -> kepler.v1.SessionEvent
-	38, // 9: kepler.v1.StatusFrame.status:type_name -> kepler.v1.SessionStatus
-	36, // 10: kepler.v1.StreamEventsResponse.event:type_name -> kepler.v1.SessionEvent
-	33, // 11: kepler.v1.StreamEventsResponse.delta:type_name -> kepler.v1.DeltaFrame
-	34, // 12: kepler.v1.StreamEventsResponse.status:type_name -> kepler.v1.StatusFrame
+	38, // 4: kepler.v1.AppendEventsRequest.events:type_name -> kepler.v1.SessionEvent
+	39, // 5: kepler.v1.CreateSessionResponse.session:type_name -> kepler.v1.SessionInfo
+	39, // 6: kepler.v1.ListSessionsResponse.sessions:type_name -> kepler.v1.SessionInfo
+	39, // 7: kepler.v1.GetSessionResponse.session:type_name -> kepler.v1.SessionInfo
+	38, // 8: kepler.v1.GetSessionResponse.events:type_name -> kepler.v1.SessionEvent
+	40, // 9: kepler.v1.StatusFrame.status:type_name -> kepler.v1.SessionStatus
+	38, // 10: kepler.v1.StreamEventsResponse.event:type_name -> kepler.v1.SessionEvent
+	35, // 11: kepler.v1.StreamEventsResponse.delta:type_name -> kepler.v1.DeltaFrame
+	36, // 12: kepler.v1.StreamEventsResponse.status:type_name -> kepler.v1.StatusFrame
 	2,  // 13: kepler.v1.WorkerService.RegisterWorker:input_type -> kepler.v1.RegisterWorkerRequest
 	4,  // 14: kepler.v1.WorkerService.Heartbeat:input_type -> kepler.v1.HeartbeatRequest
 	6,  // 15: kepler.v1.WorkerService.AcquireTask:input_type -> kepler.v1.AcquireTaskRequest
@@ -2131,25 +2256,27 @@ var file_kepler_v1_runtime_proto_depIdxs = []int32{
 	26, // 25: kepler.v1.SessionService.ResolveApproval:input_type -> kepler.v1.ResolveApprovalRequest
 	28, // 26: kepler.v1.SessionService.ResumeSession:input_type -> kepler.v1.ResumeSessionRequest
 	30, // 27: kepler.v1.SessionService.CancelSession:input_type -> kepler.v1.CancelSessionRequest
-	32, // 28: kepler.v1.SessionService.StreamEvents:input_type -> kepler.v1.StreamEventsRequest
-	3,  // 29: kepler.v1.WorkerService.RegisterWorker:output_type -> kepler.v1.RegisterWorkerResponse
-	5,  // 30: kepler.v1.WorkerService.Heartbeat:output_type -> kepler.v1.HeartbeatResponse
-	7,  // 31: kepler.v1.WorkerService.AcquireTask:output_type -> kepler.v1.AcquireTaskResponse
-	9,  // 32: kepler.v1.WorkerService.RenewLease:output_type -> kepler.v1.RenewLeaseResponse
-	11, // 33: kepler.v1.WorkerService.AppendEvents:output_type -> kepler.v1.AppendEventsResponse
-	13, // 34: kepler.v1.WorkerService.CompleteTask:output_type -> kepler.v1.CompleteTaskResponse
-	15, // 35: kepler.v1.WorkerService.SuspendTask:output_type -> kepler.v1.SuspendTaskResponse
-	17, // 36: kepler.v1.WorkerService.FailTask:output_type -> kepler.v1.FailTaskResponse
-	19, // 37: kepler.v1.SessionService.CreateSession:output_type -> kepler.v1.CreateSessionResponse
-	21, // 38: kepler.v1.SessionService.ListSessions:output_type -> kepler.v1.ListSessionsResponse
-	23, // 39: kepler.v1.SessionService.GetSession:output_type -> kepler.v1.GetSessionResponse
-	25, // 40: kepler.v1.SessionService.SendMessage:output_type -> kepler.v1.SendMessageResponse
-	27, // 41: kepler.v1.SessionService.ResolveApproval:output_type -> kepler.v1.ResolveApprovalResponse
-	29, // 42: kepler.v1.SessionService.ResumeSession:output_type -> kepler.v1.ResumeSessionResponse
-	31, // 43: kepler.v1.SessionService.CancelSession:output_type -> kepler.v1.CancelSessionResponse
-	35, // 44: kepler.v1.SessionService.StreamEvents:output_type -> kepler.v1.StreamEventsResponse
-	29, // [29:45] is the sub-list for method output_type
-	13, // [13:29] is the sub-list for method input_type
+	32, // 28: kepler.v1.SessionService.CancelTask:input_type -> kepler.v1.CancelTaskRequest
+	34, // 29: kepler.v1.SessionService.StreamEvents:input_type -> kepler.v1.StreamEventsRequest
+	3,  // 30: kepler.v1.WorkerService.RegisterWorker:output_type -> kepler.v1.RegisterWorkerResponse
+	5,  // 31: kepler.v1.WorkerService.Heartbeat:output_type -> kepler.v1.HeartbeatResponse
+	7,  // 32: kepler.v1.WorkerService.AcquireTask:output_type -> kepler.v1.AcquireTaskResponse
+	9,  // 33: kepler.v1.WorkerService.RenewLease:output_type -> kepler.v1.RenewLeaseResponse
+	11, // 34: kepler.v1.WorkerService.AppendEvents:output_type -> kepler.v1.AppendEventsResponse
+	13, // 35: kepler.v1.WorkerService.CompleteTask:output_type -> kepler.v1.CompleteTaskResponse
+	15, // 36: kepler.v1.WorkerService.SuspendTask:output_type -> kepler.v1.SuspendTaskResponse
+	17, // 37: kepler.v1.WorkerService.FailTask:output_type -> kepler.v1.FailTaskResponse
+	19, // 38: kepler.v1.SessionService.CreateSession:output_type -> kepler.v1.CreateSessionResponse
+	21, // 39: kepler.v1.SessionService.ListSessions:output_type -> kepler.v1.ListSessionsResponse
+	23, // 40: kepler.v1.SessionService.GetSession:output_type -> kepler.v1.GetSessionResponse
+	25, // 41: kepler.v1.SessionService.SendMessage:output_type -> kepler.v1.SendMessageResponse
+	27, // 42: kepler.v1.SessionService.ResolveApproval:output_type -> kepler.v1.ResolveApprovalResponse
+	29, // 43: kepler.v1.SessionService.ResumeSession:output_type -> kepler.v1.ResumeSessionResponse
+	31, // 44: kepler.v1.SessionService.CancelSession:output_type -> kepler.v1.CancelSessionResponse
+	33, // 45: kepler.v1.SessionService.CancelTask:output_type -> kepler.v1.CancelTaskResponse
+	37, // 46: kepler.v1.SessionService.StreamEvents:output_type -> kepler.v1.StreamEventsResponse
+	30, // [30:47] is the sub-list for method output_type
+	13, // [13:30] is the sub-list for method input_type
 	13, // [13:13] is the sub-list for extension type_name
 	13, // [13:13] is the sub-list for extension extendee
 	0,  // [0:13] is the sub-list for field type_name
@@ -2161,7 +2288,7 @@ func file_kepler_v1_runtime_proto_init() {
 		return
 	}
 	file_kepler_v1_events_proto_init()
-	file_kepler_v1_runtime_proto_msgTypes[35].OneofWrappers = []any{
+	file_kepler_v1_runtime_proto_msgTypes[37].OneofWrappers = []any{
 		(*StreamEventsResponse_Event)(nil),
 		(*StreamEventsResponse_Delta)(nil),
 		(*StreamEventsResponse_Status)(nil),
@@ -2172,7 +2299,7 @@ func file_kepler_v1_runtime_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kepler_v1_runtime_proto_rawDesc), len(file_kepler_v1_runtime_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   36,
+			NumMessages:   38,
 			NumExtensions: 0,
 			NumServices:   2,
 		},
