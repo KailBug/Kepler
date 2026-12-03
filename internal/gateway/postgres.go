@@ -43,6 +43,11 @@ func (s *PostgresStore) WithLeaseTTL(ttl time.Duration) *PostgresStore {
 	return s
 }
 
+// LeaseTTL returns the configured in_progress idempotency lock TTL.
+func (s *PostgresStore) LeaseTTL() time.Duration {
+	return s.leaseTTL
+}
+
 func (s *PostgresStore) Migrate(ctx context.Context) error {
 	for _, sql := range []string{migrations.GatewaySQL, migrations.TaskRetrySQL} {
 		if _, err := s.pool.Exec(ctx, sql); err != nil {
@@ -52,48 +57,117 @@ func (s *PostgresStore) Migrate(ctx context.Context) error {
 	return nil
 }
 
-func (s *PostgresStore) BeginIdempotency(ctx context.Context, key, toolName, sessionID, turnID string) (*CallResult, bool, error) {
+func (s *PostgresStore) BeginIdempotency(ctx context.Context, call CallContext, toolName string) (*CallResult, bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback(ctx)
+
 	now := s.now().UnixMilli()
 	expiresAt := now + s.leaseTTL.Milliseconds()
-	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO tool_idempotency (idempotency_key, tool_name, session_id, turn_id, status, lease_expires_at_ms, created_at_ms, updated_at_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO tool_idempotency (
+			idempotency_key, tool_name, session_id, turn_id, status,
+			lease_epoch, lease_expires_at_ms, created_at_ms, updated_at_ms
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
 		ON CONFLICT (idempotency_key) DO NOTHING
-	`, key, toolName, sessionID, turnID, IdempotencyStatusInProgress, expiresAt, now)
+	`, call.IdempotencyKey, toolName, call.SessionID, call.TurnID, IdempotencyStatusInProgress, call.LeaseEpoch, expiresAt, now)
 	if err != nil {
 		return nil, false, err
 	}
 	if tag.RowsAffected() == 1 {
+		if err := tx.Commit(ctx); err != nil {
+			return nil, false, err
+		}
 		return nil, true, nil
 	}
 
 	var (
-		status string
-		raw    []byte
+		status           string
+		raw              []byte
+		prevEpoch        int64
+		leaseExpiresAtMs int64
 	)
-	err = s.pool.QueryRow(ctx, `
-		SELECT status, result FROM tool_idempotency WHERE idempotency_key = $1
-	`, key).Scan(&status, &raw)
+	err = tx.QueryRow(ctx, `
+		SELECT status, result, lease_epoch, lease_expires_at_ms
+		FROM tool_idempotency
+		WHERE idempotency_key = $1
+		FOR UPDATE
+	`, call.IdempotencyKey).Scan(&status, &raw, &prevEpoch, &leaseExpiresAtMs)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Rare race with AbortIdempotency; retry once.
-		return s.BeginIdempotency(ctx, key, toolName, sessionID, turnID)
+		// Concurrent AbortIdempotency or Reaper deleted the row; insert cleanly inside this tx.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tool_idempotency (
+				idempotency_key, tool_name, session_id, turn_id, status,
+				lease_epoch, lease_expires_at_ms, created_at_ms, updated_at_ms
+			)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+		`, call.IdempotencyKey, toolName, call.SessionID, call.TurnID, IdempotencyStatusInProgress, call.LeaseEpoch, expiresAt, now); err != nil {
+			return nil, false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, false, err
+		}
+		return nil, true, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	if status == IdempotencyStatusInProgress {
+
+	if status == IdempotencyStatusCompleted {
+		var cached CallResult
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &cached); err != nil {
+				return nil, false, fmt.Errorf("decode cached idempotency result: %w", err)
+			}
+		}
+		return &cached, false, nil
+	}
+
+	// Status is in_progress: distinguish "actively executing" (unexpired) vs "hanging" (expired).
+	if leaseExpiresAtMs == 0 || now < leaseExpiresAtMs {
+		if call.LeaseEpoch > 0 && prevEpoch > 0 && call.LeaseEpoch < prevEpoch {
+			return nil, false, ErrIdempotencyStaleEpoch
+		}
 		return nil, false, ErrIdempotencyInProgress
 	}
-	var cached CallResult
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &cached); err != nil {
-			return nil, false, fmt.Errorf("decode cached idempotency result: %w", err)
-		}
+
+	// Lock has expired ("hanging"): require strictly higher lease_epoch when previously epoched.
+	if prevEpoch > 0 && call.LeaseEpoch <= prevEpoch {
+		return nil, false, ErrIdempotencyStaleEpoch
 	}
-	return &cached, false, nil
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE tool_idempotency
+		SET tool_name = $1, session_id = $2, turn_id = $3, status = $4,
+		    lease_epoch = $5, lease_expires_at_ms = $6, updated_at_ms = $7
+		WHERE idempotency_key = $8
+	`, toolName, call.SessionID, call.TurnID, IdempotencyStatusInProgress, call.LeaseEpoch, expiresAt, now, call.IdempotencyKey); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, err
+	}
+	return nil, true, nil
 }
 
-func (s *PostgresStore) FinishIdempotency(ctx context.Context, key string, result CallResult) error {
+func (s *PostgresStore) RenewIdempotency(ctx context.Context, key string, leaseEpoch int64) (bool, error) {
+	now := s.now().UnixMilli()
+	expiresAt := now + s.leaseTTL.Milliseconds()
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE tool_idempotency
+		SET lease_expires_at_ms = $1, updated_at_ms = $2
+		WHERE idempotency_key = $3 AND status = $4 AND lease_epoch = $5
+	`, expiresAt, now, key, IdempotencyStatusInProgress, leaseEpoch)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func (s *PostgresStore) FinishIdempotency(ctx context.Context, key string, leaseEpoch int64, result CallResult) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return err
@@ -101,16 +175,28 @@ func (s *PostgresStore) FinishIdempotency(ctx context.Context, key string, resul
 	_, err = s.pool.Exec(ctx, `
 		UPDATE tool_idempotency
 		SET status = $1, result = $2, lease_expires_at_ms = 0, updated_at_ms = $3
-		WHERE idempotency_key = $4
-	`, IdempotencyStatusCompleted, raw, s.now().UnixMilli(), key)
+		WHERE idempotency_key = $4 AND status = $5 AND lease_epoch = $6
+	`, IdempotencyStatusCompleted, raw, s.now().UnixMilli(), key, IdempotencyStatusInProgress, leaseEpoch)
 	return err
 }
 
-func (s *PostgresStore) AbortIdempotency(ctx context.Context, key string) error {
+func (s *PostgresStore) AbortIdempotency(ctx context.Context, key string, leaseEpoch int64) error {
 	_, err := s.pool.Exec(ctx, `
-		DELETE FROM tool_idempotency WHERE idempotency_key = $1 AND status = $2
-	`, key, IdempotencyStatusInProgress)
+		DELETE FROM tool_idempotency WHERE idempotency_key = $1 AND status = $2 AND lease_epoch = $3
+	`, key, IdempotencyStatusInProgress, leaseEpoch)
 	return err
+}
+
+func (s *PostgresStore) ReapExpiredIdempotency(ctx context.Context) (int64, error) {
+	now := s.now().UnixMilli()
+	tag, err := s.pool.Exec(ctx, `
+		DELETE FROM tool_idempotency
+		WHERE status = $1 AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= $2
+	`, IdempotencyStatusInProgress, now)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 func (s *PostgresStore) RecordAudit(ctx context.Context, entry AuditEntry) error {
