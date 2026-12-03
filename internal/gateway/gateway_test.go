@@ -391,3 +391,76 @@ func TestGatewayActiveExecutionRenewsLockAgainstPrematureExpiry(t *testing.T) {
 		t.Fatalf("active tool execution failed: %v", err)
 	}
 }
+
+func TestMCPCancelledNotificationAbortsInFlightTool(t *testing.T) {
+	store := gateway.NewMemoryStore()
+	gw := gateway.New(store)
+
+	started := make(chan struct{})
+	aborted := make(chan struct{})
+	_ = gw.Register(gateway.Tool{
+		Metadata: gateway.ToolMetadata{Name: "cancellable_op"},
+		Handler: func(ctx context.Context, _ gateway.CallContext, _ json.RawMessage) (gateway.CallResult, error) {
+			close(started)
+			<-ctx.Done()
+			close(aborted)
+			return gateway.CallResult{}, ctx.Err()
+		},
+	})
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", gw.MCPHandler())
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	initResp, _ := postRPC(t, ts.URL+"/mcp", nil, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": "2025-03-26"},
+	})
+	mcpSession := initResp.Header.Get("Mcp-Session-Id")
+
+	callDone := make(chan map[string]any, 1)
+	go func() {
+		_, body := postRPC(t, ts.URL+"/mcp", map[string]string{
+			"Mcp-Session-Id":  mcpSession,
+			"Idempotency-Key": "k-mcp-cancel",
+		}, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      99,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "cancellable_op", "arguments": map[string]any{}},
+		})
+		callDone <- body
+	}()
+
+	<-started
+
+	// Send MCP notifications/cancelled for requestId=99 -> must cancel in-flight tool context.
+	notifResp, _ := postRPC(t, ts.URL+"/mcp", map[string]string{"Mcp-Session-Id": mcpSession}, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/cancelled",
+		"params":  map[string]any{"requestId": 99, "reason": "user cancelled"},
+	})
+	if notifResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("notifications/cancelled status = %d, want 202", notifResp.StatusCode)
+	}
+
+	select {
+	case <-aborted:
+	case <-time.After(1 * time.Second):
+		t.Fatal("in-flight tool handler ctx was not cancelled by notifications/cancelled")
+	}
+
+	body := <-callDone
+	if body["error"] == nil {
+		t.Fatalf("expected JSON-RPC error after cancellation, got %+v", body)
+	}
+
+	// Idempotency lock must have been aborted cleanly so a retry can acquire it immediately.
+	_, acquired, err := store.BeginIdempotency(context.Background(), gateway.CallContext{IdempotencyKey: "k-mcp-cancel"}, "cancellable_op")
+	if err != nil || !acquired {
+		t.Fatalf("expected idempotency lock released after cancel, got acquired=%v err=%v", acquired, err)
+	}
+}
