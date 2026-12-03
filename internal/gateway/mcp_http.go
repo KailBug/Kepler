@@ -1,12 +1,14 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/KailBug/Kepler/internal/telemetry"
 	"github.com/google/uuid"
@@ -39,6 +41,7 @@ type jsonRPCError struct {
 
 // MCPHandler returns an http.Handler implementing the MCP Streamable HTTP transport (JSON-RPC 2.0).
 func (g *Gateway) MCPHandler() http.Handler {
+	var inFlight sync.Map // "<mcpSessionId>:<rpcId>" -> context.CancelFunc
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodDelete:
@@ -74,8 +77,21 @@ func (g *Gateway) MCPHandler() http.Handler {
 			return
 		}
 
+		mcpSessionID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+
 		// JSON-RPC notifications have no "id" and expect 202 Accepted per MCP Streamable HTTP spec.
 		if len(req.ID) == 0 || string(req.ID) == "null" {
+			if req.Method == "notifications/cancelled" {
+				var cancelParams struct {
+					RequestID json.RawMessage `json:"requestId"`
+				}
+				if err := json.Unmarshal(req.Params, &cancelParams); err == nil && len(cancelParams.RequestID) > 0 {
+					key := inFlightRPCKey(mcpSessionID, cancelParams.RequestID)
+					if fn, ok := inFlight.Load(key); ok {
+						fn.(context.CancelFunc)()
+					}
+				}
+			}
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
@@ -166,8 +182,15 @@ func (g *Gateway) MCPHandler() http.Handler {
 			if params.Meta.Traceparent != "" {
 				reqCtx = telemetry.ExtractTraceparent(reqCtx, params.Meta.Traceparent)
 			}
+			callReqCtx, cancelCall := context.WithCancel(reqCtx)
+			rpcKey := inFlightRPCKey(mcpSessionID, req.ID)
+			inFlight.Store(rpcKey, cancelCall)
+			defer func() {
+				inFlight.Delete(rpcKey)
+				cancelCall()
+			}()
 
-			res, err := g.CallTool(reqCtx, params.Name, callCtx, params.Arguments)
+			res, err := g.CallTool(callReqCtx, params.Name, callCtx, params.Arguments)
 			if err != nil {
 				switch {
 				case errors.Is(err, ErrToolNotFound):
@@ -244,6 +267,10 @@ func (g *Gateway) AuditHandler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{"entries": entries})
 	})
+}
+
+func inFlightRPCKey(mcpSessionID string, id json.RawMessage) string {
+	return mcpSessionID + ":" + strings.TrimSpace(string(id))
 }
 
 func firstNonEmpty(values ...string) string {
