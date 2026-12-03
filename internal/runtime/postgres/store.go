@@ -508,21 +508,72 @@ func (s *Store) CancelSession(ctx context.Context, sessionID string) error {
 	}
 	defer tx.Rollback(ctx)
 
-	now := s.nowMs()
-	tag, err := tx.Exec(ctx, `
-		UPDATE sessions SET status = $1, active_worker_id = '', updated_at_ms = $2 WHERE id = $3
-	`, runtime.SessionStatusIdle, now, sessionID)
+	var (
+		prevStatus string
+		lastSeq    int64
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT status, last_seq FROM sessions WHERE id = $1 FOR UPDATE
+	`, sessionID).Scan(&prevStatus, &lastSeq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return runtime.ErrNotFound
+	}
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return runtime.ErrNotFound
-	}
-	if _, err := tx.Exec(ctx, `
+
+	now := s.nowMs()
+	rows, err := tx.Query(ctx, `
 		UPDATE tasks SET status = $1, cancel_requested_at_ms = $2, updated_at_ms = $2
 		WHERE session_id = $3 AND status IN ($4, $5)
-	`, runtime.TaskStatusCancelled, now, sessionID, runtime.TaskStatusPending, runtime.TaskStatusLeased); err != nil {
+		RETURNING turn_id
+	`, runtime.TaskStatusCancelled, now, sessionID, runtime.TaskStatusPending, runtime.TaskStatusLeased)
+	if err != nil {
 		return err
+	}
+	var cancelledTurnID string
+	cancelledCount := 0
+	for rows.Next() {
+		var tid string
+		if err := rows.Scan(&tid); err != nil {
+			rows.Close()
+			return err
+		}
+		if cancelledTurnID == "" {
+			cancelledTurnID = tid
+		}
+		cancelledCount++
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if cancelledCount > 0 || prevStatus != runtime.SessionStatusIdle {
+		turnID := cancelledTurnID
+		if turnID == "" {
+			err = tx.QueryRow(ctx, `
+				SELECT turn_id FROM events WHERE session_id = $1 ORDER BY seq DESC LIMIT 1
+			`, sessionID).Scan(&turnID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				turnID = uuid.NewString()
+			} else if err != nil {
+				return err
+			}
+		}
+		seq, err := insertTurnCancelledEventTx(ctx, tx, sessionID, turnID, lastSeq, now)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE sessions SET status = $1, active_worker_id = '', last_seq = $2, updated_at_ms = $3 WHERE id = $4
+		`, runtime.SessionStatusIdle, seq, now, sessionID); err != nil {
+			return err
+		}
+		if err := notifyEvents(ctx, tx, sessionID, seq); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -534,10 +585,29 @@ func (s *Store) CancelTask(ctx context.Context, taskID string) error {
 	}
 	defer tx.Rollback(ctx)
 
-	var sessionID, status string
+	var (
+		sessionID string
+		lastSeq   int64
+	)
 	err = tx.QueryRow(ctx, `
-		SELECT session_id, status FROM tasks WHERE id = $1 FOR UPDATE
-	`, taskID).Scan(&sessionID, &status)
+		SELECT id, last_seq FROM sessions
+		WHERE id = (SELECT session_id FROM tasks WHERE id = $1)
+		FOR UPDATE
+	`, taskID).Scan(&sessionID, &lastSeq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return runtime.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	var (
+		turnID string
+		status string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT turn_id, status FROM tasks WHERE id = $1 FOR UPDATE
+	`, taskID).Scan(&turnID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return runtime.ErrNotFound
 	}
@@ -557,13 +627,64 @@ func (s *Store) CancelTask(ctx context.Context, taskID string) error {
 	`, runtime.TaskStatusCancelled, now, taskID); err != nil {
 		return err
 	}
+	seq, err := insertTurnCancelledEventTx(ctx, tx, sessionID, turnID, lastSeq, now)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE sessions SET status = $1, active_worker_id = '', updated_at_ms = $2
-		WHERE id = $3 AND status = $4
-	`, runtime.SessionStatusIdle, now, sessionID, runtime.SessionStatusRunning); err != nil {
+		UPDATE sessions
+		SET status = CASE WHEN status = $1 THEN $2 ELSE status END,
+		    active_worker_id = CASE WHEN status = $1 THEN '' ELSE active_worker_id END,
+		    last_seq = $3,
+		    updated_at_ms = $4
+		WHERE id = $5
+	`, runtime.SessionStatusRunning, runtime.SessionStatusIdle, seq, now, sessionID); err != nil {
+		return err
+	}
+	if err := notifyEvents(ctx, tx, sessionID, seq); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func insertTurnCancelledEventTx(ctx context.Context, tx pgx.Tx, sessionID, turnID string, lastSeq, now int64) (int64, error) {
+	payload, err := json.Marshal(map[string]string{
+		"status": "cancelled",
+		"error":  "cancelled by user",
+	})
+	if err != nil {
+		return 0, err
+	}
+	seq := lastSeq + 1
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO events (id, session_id, seq, turn_id, type, payload, ts_ms)
+		VALUES ($1, $2, $3, $4, 'turn-ended', $5, $6)
+	`, uuid.NewString(), sessionID, seq, turnID, payload, now); err != nil {
+		return 0, err
+	}
+	return seq, nil
+}
+
+func (s *Store) ListCancelledTasks(ctx context.Context, workerID string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id FROM tasks
+		WHERE worker_id = $1 AND status = $2 AND lease_expires_at_ms > $3
+		ORDER BY cancel_requested_at_ms ASC, created_at_ms ASC
+	`, workerID, runtime.TaskStatusCancelled, s.nowMs())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 // AcquireTask claims one pending or lease-expired task using FOR UPDATE SKIP LOCKED.
@@ -731,18 +852,42 @@ func (s *Store) deadLetterClaimableTask(ctx context.Context, taskID, sessionID s
 func (s *Store) RenewLease(ctx context.Context, taskID, leaseID string, epoch int64, leaseTTL time.Duration) (runtime.Lease, error) {
 	now := s.nowMs()
 	expiresAt := now + leaseTTL.Milliseconds()
-	tag, err := s.pool.Exec(ctx, `
+	var cancelRequestedAtMs int64
+	err := s.pool.QueryRow(ctx, `
 		UPDATE tasks
 		SET lease_expires_at_ms = $1, updated_at_ms = $2
 		WHERE id = $3 AND status = $4 AND lease_id = $5 AND lease_epoch = $6
-	`, expiresAt, now, taskID, runtime.TaskStatusLeased, leaseID, epoch)
-	if err != nil {
+		RETURNING cancel_requested_at_ms
+	`, expiresAt, now, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&cancelRequestedAtMs)
+	if err == nil {
+		return runtime.Lease{
+			LeaseID:         leaseID,
+			Epoch:           epoch,
+			ExpiresAtMs:     expiresAt,
+			CancelRequested: cancelRequestedAtMs > 0,
+		}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
 		return runtime.Lease{}, err
 	}
-	if tag.RowsAffected() == 0 {
+
+	var existingExpiresAt int64
+	err = s.pool.QueryRow(ctx, `
+		SELECT lease_expires_at_ms FROM tasks
+		WHERE id = $1 AND status = $2 AND lease_id = $3 AND lease_epoch = $4
+	`, taskID, runtime.TaskStatusCancelled, leaseID, epoch).Scan(&existingExpiresAt)
+	if err == nil {
+		return runtime.Lease{
+			LeaseID:         leaseID,
+			Epoch:           epoch,
+			ExpiresAtMs:     existingExpiresAt,
+			CancelRequested: true,
+		}, nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
 		return runtime.Lease{}, runtime.ErrStaleEpoch
 	}
-	return runtime.Lease{LeaseID: leaseID, Epoch: epoch, ExpiresAtMs: expiresAt}, nil
+	return runtime.Lease{}, err
 }
 
 // AppendEvents enforces Write-Ahead monotonic seq + lease/epoch fencing inside one ACID transaction.
@@ -775,6 +920,15 @@ func (s *Store) AppendEvents(ctx context.Context, sessionID, leaseID string, epo
 		FOR UPDATE
 	`, sessionID, runtime.TaskStatusLeased).Scan(&activeLeaseID, &activeEpoch, &expiresAtMs)
 	if errors.Is(err, pgx.ErrNoRows) || activeLeaseID != leaseID || activeEpoch != epoch || expiresAtMs <= now {
+		var cancelledMatch bool
+		if qErr := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM tasks
+				WHERE session_id = $1 AND status = $2 AND lease_id = $3 AND lease_epoch = $4
+			)
+		`, sessionID, runtime.TaskStatusCancelled, leaseID, epoch).Scan(&cancelledMatch); qErr == nil && cancelledMatch {
+			return 0, runtime.ErrTaskCancelled
+		}
 		return 0, runtime.ErrStaleEpoch
 	}
 	if err != nil {
@@ -848,20 +1002,27 @@ func (s *Store) FailTask(ctx context.Context, taskID, leaseID string, epoch int6
 
 	var (
 		turnID      string
+		status      string
 		attempts    int
 		maxAttempts int
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT turn_id, attempts, max_attempts
+		SELECT turn_id, status, attempts, max_attempts
 		FROM tasks
-		WHERE id = $1 AND status = $2 AND lease_id = $3 AND lease_epoch = $4
+		WHERE id = $1 AND lease_id = $2 AND lease_epoch = $3
 		FOR UPDATE
-	`, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&turnID, &attempts, &maxAttempts)
+	`, taskID, leaseID, epoch).Scan(&turnID, &status, &attempts, &maxAttempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return runtime.ErrStaleEpoch
 	}
 	if err != nil {
 		return err
+	}
+	if status == runtime.TaskStatusCancelled {
+		return runtime.ErrTaskCancelled
+	}
+	if status != runtime.TaskStatusLeased {
+		return runtime.ErrStaleEpoch
 	}
 
 	now := s.nowMs()
@@ -972,6 +1133,12 @@ func (s *Store) finishTask(ctx context.Context, taskID, leaseID string, epoch in
 		RETURNING session_id
 	`, taskStatus, note, now, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&sessionID)
 	if errors.Is(err, pgx.ErrNoRows) {
+		var status string
+		if qErr := tx.QueryRow(ctx, `
+			SELECT status FROM tasks WHERE id = $1 AND lease_id = $2 AND lease_epoch = $3
+		`, taskID, leaseID, epoch).Scan(&status); qErr == nil && status == runtime.TaskStatusCancelled {
+			return runtime.ErrTaskCancelled
+		}
 		return runtime.ErrStaleEpoch
 	}
 	if err != nil {
