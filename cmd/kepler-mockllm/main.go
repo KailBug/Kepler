@@ -22,6 +22,7 @@ type cliConfig struct {
 	defaultScenario string
 	chunkSize       int
 	chunkDelay      time.Duration
+	fault           mockllm.FaultConfig
 }
 
 func loadConfig(args []string) (cliConfig, error) {
@@ -30,18 +31,20 @@ func loadConfig(args []string) (cliConfig, error) {
 	defaultModelsRaw := envOrDefault("KEPLER_MOCKLLM_MODELS", strings.Join(mockllm.DefaultModels, ","))
 	defaultScenariosPath := strings.TrimSpace(os.Getenv("KEPLER_MOCKLLM_SCENARIOS"))
 	defaultScenarioName := strings.TrimSpace(os.Getenv("KEPLER_MOCKLLM_DEFAULT_SCENARIO"))
-	defaultChunkSize := mockllm.DefaultChunkSize
-	if raw := strings.TrimSpace(os.Getenv("KEPLER_MOCKLLM_CHUNK_SIZE")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			defaultChunkSize = n
-		}
-	}
-	var defaultChunkDelay time.Duration
-	if raw := strings.TrimSpace(os.Getenv("KEPLER_MOCKLLM_CHUNK_DELAY")); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
-			defaultChunkDelay = d
-		}
-	}
+	defaultChunkSize := envInt("KEPLER_MOCKLLM_CHUNK_SIZE", mockllm.DefaultChunkSize)
+	defaultChunkDelay := envDuration("KEPLER_MOCKLLM_CHUNK_DELAY", 0)
+
+	defaultSeed := envInt64("KEPLER_MOCKLLM_SEED", mockllm.DefaultFaultSeed)
+	defaultDelay := envDuration("KEPLER_MOCKLLM_DELAY", 0)
+	defaultDelayJitter := envDuration("KEPLER_MOCKLLM_DELAY_JITTER", 0)
+	defaultRate429 := envFloat("KEPLER_MOCKLLM_RATE_429", 0)
+	defaultRetryAfter := envOrDefault("KEPLER_MOCKLLM_RETRY_AFTER", mockllm.DefaultRetryAfter)
+	defaultRate5xx := envFloat("KEPLER_MOCKLLM_RATE_5XX", 0)
+	defaultStatus5xx := envInt("KEPLER_MOCKLLM_STATUS_5XX", mockllm.Default5xxStatus)
+	defaultRateDrop := envFloat("KEPLER_MOCKLLM_RATE_DROP_STREAM", 0)
+	defaultDropAfter := envInt("KEPLER_MOCKLLM_DROP_AFTER_CHUNKS", mockllm.DefaultDropAfterChunks)
+	defaultRateMalformed := envFloat("KEPLER_MOCKLLM_RATE_MALFORMED_JSON", 0)
+	defaultRateTruncate := envFloat("KEPLER_MOCKLLM_RATE_TRUNCATE_ARGS", 0)
 
 	fs := flag.NewFlagSet("kepler-mockllm", flag.ContinueOnError)
 	var (
@@ -52,6 +55,17 @@ func loadConfig(args []string) (cliConfig, error) {
 		defaultScenario = fs.String("default-scenario", defaultScenarioName, "optional default scenario name when no header/model matches")
 		chunkSize       = fs.Int("chunk-size", defaultChunkSize, "number of runes per SSE delta chunk")
 		chunkDelay      = fs.Duration("chunk-delay", defaultChunkDelay, "optional delay between SSE chunks (e.g. 10ms)")
+		seed            = fs.Int64("seed", defaultSeed, "deterministic PRNG seed for fault injection")
+		delay           = fs.Duration("delay", defaultDelay, "fixed latency injected before each completion")
+		delayJitter     = fs.Duration("delay-jitter", defaultDelayJitter, "random latency jitter [0, delay-jitter]")
+		rate429         = fs.Float64("rate-429", defaultRate429, "probability [0..1] of injecting HTTP 429")
+		retryAfter      = fs.String("retry-after", defaultRetryAfter, "Retry-After header value for injected 429 responses")
+		rate5xx         = fs.Float64("rate-5xx", defaultRate5xx, "probability [0..1] of injecting HTTP 5xx")
+		status5xx       = fs.Int("status-5xx", defaultStatus5xx, "HTTP status code for injected 5xx errors")
+		rateDrop        = fs.Float64("rate-drop-stream", defaultRateDrop, "probability [0..1] of dropping SSE stream mid-flight")
+		dropAfter       = fs.Int("drop-after-chunks", defaultDropAfter, "number of SSE chunks flushed before dropping stream")
+		rateMalformed   = fs.Float64("rate-malformed-json", defaultRateMalformed, "probability [0..1] of emitting malformed JSON")
+		rateTruncate    = fs.Float64("rate-truncate-args", defaultRateTruncate, "probability [0..1] of truncating tool_calls arguments")
 	)
 	if err := fs.Parse(args); err != nil {
 		return cliConfig{}, err
@@ -71,6 +85,19 @@ func loadConfig(args []string) (cliConfig, error) {
 		defaultScenario: strings.TrimSpace(*defaultScenario),
 		chunkSize:       *chunkSize,
 		chunkDelay:      *chunkDelay,
+		fault: mockllm.FaultConfig{
+			Seed:                 *seed,
+			Delay:                *delay,
+			DelayJitter:          *delayJitter,
+			Rate429:              *rate429,
+			RetryAfter:           *retryAfter,
+			Rate5xx:              *rate5xx,
+			Status5xx:            *status5xx,
+			RateDropStream:       *rateDrop,
+			DropAfterChunks:      *dropAfter,
+			RateMalformedJSON:    *rateMalformed,
+			RateTruncateToolArgs: *rateTruncate,
+		},
 	}, nil
 }
 
@@ -94,6 +121,7 @@ func buildServer(cfg cliConfig, logger *slog.Logger) (*mockllm.Server, error) {
 		}
 		responder = eng
 	}
+	responder = mockllm.NewFaultInjector(responder, cfg.fault)
 	return mockllm.NewServer(mockllm.Options{
 		Addr:              cfg.addr,
 		APIKey:            cfg.apiKey,
@@ -108,6 +136,42 @@ func buildServer(cfg cliConfig, logger *slog.Logger) (*mockllm.Server, error) {
 func envOrDefault(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+func envInt64(key string, fallback int64) int64 {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+func envFloat(key string, fallback float64) float64 {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil {
+			return v
+		}
+	}
+	return fallback
+}
+
+func envDuration(key string, fallback time.Duration) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+			return d
+		}
 	}
 	return fallback
 }
