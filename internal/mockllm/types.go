@@ -197,12 +197,14 @@ type APIError struct {
 // ResponsePlan describes the logical assistant turn resolved by a Responder before wire serialization.
 // Scenario engines (M2-W2-S2) and fault injectors (M2-W2-S3) produce or wrap ResponsePlan.
 type ResponsePlan struct {
-	Model        string
-	Content      string
-	ToolCalls    []ToolCall
-	FinishReason string
-	ChunkSize    int
-	ChunkDelay   time.Duration
+	Model           string
+	Content         string
+	ToolCalls       []ToolCall
+	FinishReason    string
+	ChunkSize       int
+	ChunkDelay      time.Duration
+	DropAfterChunks int  // > 0: flush N SSE chunks then abort stream before finish_reason/[DONE]
+	MalformedJSON   bool // true: write syntactically invalid JSON payload / SSE frame
 }
 
 // Responder turns an incoming OpenAI chat completion request into a ResponsePlan.
