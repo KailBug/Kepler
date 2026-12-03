@@ -13,7 +13,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/KailBug/Kepler/internal/telemetry"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 const (
@@ -48,19 +51,20 @@ type Options struct {
 
 // Server serves OpenAI-compatible /v1/models and /v1/chat/completions endpoints.
 type Server struct {
-	addr         string
-	apiKey       string
-	models       []string
-	modelSet     map[string]struct{}
-	responder    Responder
-	chunkSize    int
-	chunkDelay   time.Duration
-	logger       *slog.Logger
-	now          func() time.Time
-	createdUnix  int64
-	mux          *http.ServeMux
-	httpServer   *http.Server
-	listener     net.Listener
+	addr        string
+	apiKey      string
+	models      []string
+	modelSet    map[string]struct{}
+	responder   Responder
+	chunkSize   int
+	chunkDelay  time.Duration
+	logger      *slog.Logger
+	now         func() time.Time
+	createdUnix int64
+	metrics     *Metrics
+	mux         *http.ServeMux
+	httpServer  *http.Server
+	listener    net.Listener
 }
 
 func NewServer(opts Options) *Server {
@@ -115,17 +119,22 @@ func NewServer(opts Options) *Server {
 		logger:      logger,
 		now:         nowFn,
 		createdUnix: nowFn().Unix(),
+		metrics:     NewMetrics(),
 		mux:         http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
 }
 
+// Metrics returns the server's Prometheus-style counters.
+func (s *Server) Metrics() *Metrics { return s.metrics }
+
 // Handler returns the http.Handler for embedding in httptest.NewServer or custom servers.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := telemetry.ExtractHTTPHeaders(r.Context(), r.Header)
 		w.Header().Set("X-Request-Id", "req_"+strings.ReplaceAll(uuid.NewString(), "-", ""))
-		s.mux.ServeHTTP(w, r)
+		s.mux.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -171,6 +180,11 @@ func (s *Server) registerRoutes() {
 			"status":  "ok",
 			"service": "kepler-mockllm",
 		})
+	})
+	s.mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, s.metrics.RenderPrometheus())
 	})
 
 	s.mux.HandleFunc("GET /v1/models", s.handleListModels)
@@ -248,27 +262,50 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	start := time.Now()
+	ctx, span := telemetry.Tracer("kepler.mockllm").Start(r.Context(), "kepler.mockllm.chat_completions")
+	defer span.End()
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes))
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "failed to read request body")
+		s.metrics.RecordRequest("", false, http.StatusBadRequest, time.Since(start).Milliseconds())
 		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "", "failed to read request body")
 		return
 	}
 
 	var req ChatCompletionRequest
 	if err := json.Unmarshal(body, &req); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "invalid JSON request body")
+		s.metrics.RecordRequest("", false, http.StatusBadRequest, time.Since(start).Milliseconds())
 		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "", "invalid JSON request body: "+err.Error())
 		return
 	}
 	if strings.TrimSpace(req.Model) == "" {
+		span.SetStatus(codes.Error, "missing model")
+		s.metrics.RecordRequest("", req.Stream, http.StatusBadRequest, time.Since(start).Milliseconds())
 		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "", "you must provide a model parameter")
 		return
 	}
 	if len(req.Messages) == 0 {
+		span.SetStatus(codes.Error, "empty messages")
+		s.metrics.RecordRequest(req.Model, req.Stream, http.StatusBadRequest, time.Since(start).Milliseconds())
 		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "", "messages must be a non-empty array")
 		return
 	}
 
-	plan, err := s.responder.Respond(r.Context(), req, r.Header)
+	span.SetAttributes(
+		attribute.String("gen_ai.request.model", req.Model),
+		attribute.Bool("kepler.mockllm.stream", req.Stream),
+		attribute.Int("kepler.mockllm.messages_count", len(req.Messages)),
+	)
+	if scHdr := strings.TrimSpace(r.Header.Get(HeaderScenario)); scHdr != "" {
+		span.SetAttributes(attribute.String("kepler.mockllm.scenario", scHdr))
+	}
+
+	plan, err := s.responder.Respond(ctx, req, r.Header)
 	if err != nil {
 		var httpErr *HTTPError
 		if errors.As(err, &httpErr) {
@@ -283,9 +320,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			if errType == "" {
 				errType = "server_error"
 			}
+			faultLabel := classifyHTTPFault(status, httpErr.Code)
+			if faultLabel != "" {
+				span.SetAttributes(attribute.String("kepler.mockllm.fault", faultLabel))
+				s.metrics.RecordFault(faultLabel)
+			}
+			span.RecordError(err)
+			span.SetStatus(codes.Error, httpErr.Message)
+			s.metrics.RecordRequest(req.Model, req.Stream, status, time.Since(start).Milliseconds())
 			writeAPIError(w, status, errType, httpErr.Code, httpErr.Message)
 			return
 		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		s.metrics.RecordRequest(req.Model, req.Stream, http.StatusInternalServerError, time.Since(start).Milliseconds())
 		writeAPIError(w, http.StatusInternalServerError, "server_error", "", err.Error())
 		return
 	}
@@ -295,11 +343,40 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	created := s.now().Unix()
 	usage := estimateUsage(req, plan)
 
+	span.SetAttributes(
+		attribute.String("kepler.mockllm.finish_reason", plan.FinishReason),
+		attribute.Int("gen_ai.usage.input_tokens", usage.PromptTokens),
+		attribute.Int("gen_ai.usage.output_tokens", usage.CompletionTokens),
+	)
+	if plan.InjectedFault != "" {
+		span.SetAttributes(attribute.String("kepler.mockllm.fault", plan.InjectedFault))
+		s.metrics.RecordFault(plan.InjectedFault)
+		if plan.DropAfterChunks > 0 || plan.MalformedJSON {
+			span.SetStatus(codes.Error, "injected wire fault: "+plan.InjectedFault)
+		}
+	}
+
 	if req.Stream {
-		s.writeStreamCompletion(w, r, req, plan, completionID, created, usage)
+		chunks := s.writeStreamCompletion(w, r.WithContext(ctx), req, plan, completionID, created, usage)
+		s.metrics.AddStreamChunks(chunks)
+		s.metrics.RecordRequest(req.Model, true, http.StatusOK, time.Since(start).Milliseconds())
 		return
 	}
 	s.writeJSONCompletion(w, plan, completionID, created, usage)
+	s.metrics.RecordRequest(req.Model, false, http.StatusOK, time.Since(start).Milliseconds())
+}
+
+func classifyHTTPFault(status int, code string) string {
+	switch {
+	case status == http.StatusTooManyRequests:
+		return Fault429
+	case code == "stream_disconnected":
+		return FaultDropStream
+	case status >= 500 && status <= 599:
+		return Fault5xx
+	default:
+		return ""
+	}
 }
 
 func (s *Server) normalizePlan(req ChatCompletionRequest, plan ResponsePlan) ResponsePlan {
@@ -370,11 +447,11 @@ func (s *Server) writeStreamCompletion(
 	id string,
 	created int64,
 	usage Usage,
-) {
+) int64 {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeAPIError(w, http.StatusInternalServerError, "server_error", "", "streaming unsupported")
-		return
+		return 0
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -384,7 +461,7 @@ func (s *Server) writeStreamCompletion(
 	w.WriteHeader(http.StatusOK)
 
 	ctx := r.Context()
-	sentChunks := 0
+	var sentChunks int64
 	writeChunk := func(chunk ChatCompletionChunk) bool {
 		raw, err := json.Marshal(chunk)
 		if err != nil {
@@ -395,7 +472,7 @@ func (s *Server) writeStreamCompletion(
 		}
 		flusher.Flush()
 		sentChunks++
-		if plan.DropAfterChunks > 0 && sentChunks >= plan.DropAfterChunks {
+		if plan.DropAfterChunks > 0 && int(sentChunks) >= plan.DropAfterChunks {
 			return false
 		}
 		return true
@@ -427,19 +504,20 @@ func (s *Server) writeStreamCompletion(
 		Model:   plan.Model,
 		Choices: []ChunkChoice{{Index: 0, Delta: openDelta}},
 	}) {
-		return
+		return sentChunks
 	}
 
 	if plan.MalformedJSON {
 		_, _ = fmt.Fprintf(w, "data: {\"id\":%q,\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"corrupt\n\n", id)
 		flusher.Flush()
-		return
+		sentChunks++
+		return sentChunks
 	}
 
 	// 2. Content text deltas
 	for _, part := range splitRunes(plan.Content, plan.ChunkSize) {
 		if !sleepDelay() {
-			return
+			return sentChunks
 		}
 		p := part
 		if !writeChunk(ChatCompletionChunk{
@@ -449,14 +527,14 @@ func (s *Server) writeStreamCompletion(
 			Model:   plan.Model,
 			Choices: []ChunkChoice{{Index: 0, Delta: ChunkDelta{Content: &p}}},
 		}) {
-			return
+			return sentChunks
 		}
 	}
 
 	// 3. Tool call deltas (header with id/type/name, followed by chunked arguments)
 	for idx, tc := range plan.ToolCalls {
 		if !sleepDelay() {
-			return
+			return sentChunks
 		}
 		if !writeChunk(ChatCompletionChunk{
 			ID:      id,
@@ -478,11 +556,11 @@ func (s *Server) writeStreamCompletion(
 				},
 			}},
 		}) {
-			return
+			return sentChunks
 		}
 		for _, argPart := range splitRunes(tc.Function.Arguments, plan.ChunkSize) {
 			if !sleepDelay() {
-				return
+				return sentChunks
 			}
 			if !writeChunk(ChatCompletionChunk{
 				ID:      id,
@@ -501,7 +579,7 @@ func (s *Server) writeStreamCompletion(
 					},
 				}},
 			}) {
-				return
+				return sentChunks
 			}
 		}
 	}
@@ -515,7 +593,7 @@ func (s *Server) writeStreamCompletion(
 		Model:   plan.Model,
 		Choices: []ChunkChoice{{Index: 0, Delta: ChunkDelta{}, FinishReason: &finish}},
 	}) {
-		return
+		return sentChunks
 	}
 
 	// 5. Optional trailing usage chunk when stream_options.include_usage is set
@@ -529,12 +607,13 @@ func (s *Server) writeStreamCompletion(
 			Choices: []ChunkChoice{},
 			Usage:   &u,
 		}) {
-			return
+			return sentChunks
 		}
 	}
 
 	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	flusher.Flush()
+	return sentChunks
 }
 
 func splitRunes(text string, chunkSize int) []string {
