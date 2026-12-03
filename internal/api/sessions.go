@@ -35,6 +35,7 @@ type SessionRoutesOptions struct {
 //   - POST /api/sessions/{id}/approvals/{toolCallId}
 //   - POST /api/sessions/{id}/resume
 //   - POST /api/sessions/{id}/cancel
+//   - POST /api/tasks/{id}/cancel
 func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 	bc := opts.Broadcaster
 	if bc == nil {
@@ -230,6 +231,18 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 			return
 		}
 		bc.Notify(id)
+		writeJSON(w, http.StatusAccepted, map[string]any{})
+	})
+
+	mux.HandleFunc("POST /api/tasks/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if err := opts.Store.CancelTask(r.Context(), id); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		if task, err := opts.Store.GetTask(r.Context(), id); err == nil && task.SessionID != "" {
+			bc.Notify(task.SessionID)
+		}
 		writeJSON(w, http.StatusAccepted, map[string]any{})
 	})
 
