@@ -333,6 +333,12 @@ func (s *Server) normalizePlan(req ChatCompletionRequest, plan ResponsePlan) Res
 }
 
 func (s *Server) writeJSONCompletion(w http.ResponseWriter, plan ResponsePlan, id string, created int64, usage Usage) {
+	if plan.MalformedJSON {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"id":%q,"object":"chat.completion","choices":[{"index":0,"message":`, id)
+		return
+	}
 	var contentPtr *string
 	if plan.Content != "" || len(plan.ToolCalls) == 0 {
 		c := plan.Content
@@ -378,6 +384,7 @@ func (s *Server) writeStreamCompletion(
 	w.WriteHeader(http.StatusOK)
 
 	ctx := r.Context()
+	sentChunks := 0
 	writeChunk := func(chunk ChatCompletionChunk) bool {
 		raw, err := json.Marshal(chunk)
 		if err != nil {
@@ -387,6 +394,10 @@ func (s *Server) writeStreamCompletion(
 			return false
 		}
 		flusher.Flush()
+		sentChunks++
+		if plan.DropAfterChunks > 0 && sentChunks >= plan.DropAfterChunks {
+			return false
+		}
 		return true
 	}
 	sleepDelay := func() bool {
@@ -416,6 +427,12 @@ func (s *Server) writeStreamCompletion(
 		Model:   plan.Model,
 		Choices: []ChunkChoice{{Index: 0, Delta: openDelta}},
 	}) {
+		return
+	}
+
+	if plan.MalformedJSON {
+		_, _ = fmt.Fprintf(w, "data: {\"id\":%q,\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"corrupt\n\n", id)
+		flusher.Flush()
 		return
 	}
 
