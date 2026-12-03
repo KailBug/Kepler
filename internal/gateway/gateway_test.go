@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/KailBug/Kepler/internal/gateway"
 )
@@ -192,5 +193,201 @@ func TestGatewayIdempotencyInProgressAndAbort(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("first call failed: %v", err)
+	}
+}
+
+func TestGatewayIdempotencyTakeoverFencingAndReaper(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	store := gateway.NewMemoryStore().
+		WithClock(func() time.Time { return now }).
+		WithLeaseTTL(30 * time.Second)
+	gw := gateway.New(store)
+
+	var runs atomic.Int32
+	_ = gw.Register(gateway.Tool{
+		Metadata: gateway.ToolMetadata{Name: "side_effect_op"},
+		Handler: func(_ context.Context, call gateway.CallContext, _ json.RawMessage) (gateway.CallResult, error) {
+			n := runs.Add(1)
+			return gateway.CallResult{Content: "ok-epoch-" + string(rune('0'+call.LeaseEpoch)) + "-run-" + string(rune('0'+n))}, nil
+		},
+	})
+
+	// 1. Simulate Worker 1 (epoch=1) crashing mid-execution leaving a hanging in_progress lock.
+	_, acquired, err := store.BeginIdempotency(ctx, gateway.CallContext{
+		IdempotencyKey: "sess-x:call-1",
+		SessionID:      "sess-x",
+		TurnID:         "turn-1",
+		LeaseEpoch:     1,
+	}, "side_effect_op")
+	if err != nil || !acquired {
+		t.Fatalf("BeginIdempotency(epoch=1): acquired=%v err=%v", acquired, err)
+	}
+
+	// While lock has NOT expired ("正在执行"), even epoch=2 must get ErrIdempotencyInProgress.
+	now = now.Add(10 * time.Second)
+	if _, err := gw.CallTool(ctx, "side_effect_op", gateway.CallContext{
+		IdempotencyKey: "sess-x:call-1",
+		LeaseEpoch:     2,
+	}, nil); !errors.Is(err, gateway.ErrIdempotencyInProgress) {
+		t.Fatalf("expected ErrIdempotencyInProgress before lock expiry, got %v", err)
+	}
+
+	// Advance past lock TTL -> lock is now hanging ("悬挂").
+	now = now.Add(25 * time.Second)
+
+	// Stale/same epoch=1 cannot re-acquire an epoched hanging lock.
+	if _, err := gw.CallTool(ctx, "side_effect_op", gateway.CallContext{
+		IdempotencyKey: "sess-x:call-1",
+		LeaseEpoch:     1,
+	}, nil); !errors.Is(err, gateway.ErrIdempotencyStaleEpoch) {
+		t.Fatalf("expected ErrIdempotencyStaleEpoch for zombie epoch=1, got %v", err)
+	}
+
+	// Higher epoch=2 takes over via MCP Streamable HTTP (_meta.leaseEpoch) and completes cleanly.
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", gw.MCPHandler())
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	resp, body := postRPC(t, ts.URL+"/mcp", nil, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      10,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "side_effect_op",
+			"arguments": map[string]any{},
+			"_meta": map[string]any{
+				"idempotencyKey": "sess-x:call-1",
+				"sessionId":      "sess-x",
+				"turnId":         "turn-1",
+				"toolCallId":     "call-1",
+				"leaseEpoch":     2,
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("MCP takeover status=%d body=%v", resp.StatusCode, body)
+	}
+	text := body["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if text != "ok-epoch-2-run-1" || runs.Load() != 1 {
+		t.Fatalf("unexpected takeover result: text=%q runs=%d", text, runs.Load())
+	}
+
+	// 2. Zombie Abort/Finish fencing: epoch=1 must not clobber epoch=2's active lock.
+	_, acquired, err = store.BeginIdempotency(ctx, gateway.CallContext{
+		IdempotencyKey: "sess-x:call-2",
+		LeaseEpoch:     1,
+	}, "side_effect_op")
+	if err != nil || !acquired {
+		t.Fatalf("BeginIdempotency(call-2, epoch=1): %v", err)
+	}
+	now = now.Add(35 * time.Second)
+	_, acquired, err = store.BeginIdempotency(ctx, gateway.CallContext{
+		IdempotencyKey: "sess-x:call-2",
+		LeaseEpoch:     2,
+	}, "side_effect_op")
+	if err != nil || !acquired {
+		t.Fatalf("BeginIdempotency(call-2, epoch=2 takeover): %v", err)
+	}
+	_ = store.AbortIdempotency(ctx, "sess-x:call-2", 1)
+	_ = store.FinishIdempotency(ctx, "sess-x:call-2", 1, gateway.CallResult{Content: "zombie"})
+	// Epoch 2 lock must still be active in_progress!
+	if _, _, err := store.BeginIdempotency(ctx, gateway.CallContext{
+		IdempotencyKey: "sess-x:call-2",
+		LeaseEpoch:     2,
+	}, "side_effect_op"); !errors.Is(err, gateway.ErrIdempotencyInProgress) {
+		t.Fatalf("expected epoch=2 lock still in_progress after zombie abort/finish, got %v", err)
+	}
+	if err := store.FinishIdempotency(ctx, "sess-x:call-2", 2, gateway.CallResult{Content: "clean-v2"}); err != nil {
+		t.Fatalf("FinishIdempotency(epoch=2): %v", err)
+	}
+
+	// 3. Background Reaper cleans up abandoned hanging in_progress locks while preserving completed ones.
+	_, acquired, err = store.BeginIdempotency(ctx, gateway.CallContext{
+		IdempotencyKey: "sess-x:orphan",
+		LeaseEpoch:     1,
+	}, "side_effect_op")
+	if err != nil || !acquired {
+		t.Fatalf("BeginIdempotency(orphan): %v", err)
+	}
+	now = now.Add(40 * time.Second)
+
+	stopReaper := gw.StartReaper(ctx, 15*time.Millisecond, nil)
+	defer stopReaper()
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	reapedOK := false
+	for time.Now().Before(deadline) {
+		// Once reaped, even epoch=1 can reserve "sess-x:orphan" fresh (since row was deleted).
+		_, acq, err := store.BeginIdempotency(ctx, gateway.CallContext{
+			IdempotencyKey: "sess-x:orphan",
+			LeaseEpoch:     1,
+		}, "side_effect_op")
+		if err == nil && acq {
+			reapedOK = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !reapedOK {
+		t.Fatal("background reaper did not clean up expired hanging lock in time")
+	}
+
+	// Completed cache from step 2 must remain intact after reaper ran.
+	cached, acquired, err := store.BeginIdempotency(ctx, gateway.CallContext{
+		IdempotencyKey: "sess-x:call-2",
+		LeaseEpoch:     3,
+	}, "side_effect_op")
+	if err != nil || acquired || cached == nil || cached.Content != "clean-v2" {
+		t.Fatalf("completed cache corrupted by reaper: cached=%+v acquired=%v err=%v", cached, acquired, err)
+	}
+}
+
+func TestGatewayActiveExecutionRenewsLockAgainstPrematureExpiry(t *testing.T) {
+	store := gateway.NewMemoryStore().WithLeaseTTL(60 * time.Millisecond)
+	gw := gateway.New(store).WithRenewInterval(15 * time.Millisecond)
+
+	halfway := make(chan struct{})
+	proceed := make(chan struct{})
+	_ = gw.Register(gateway.Tool{
+		Metadata: gateway.ToolMetadata{Name: "long_active_op"},
+		Handler: func(_ context.Context, _ gateway.CallContext, _ json.RawMessage) (gateway.CallResult, error) {
+			time.Sleep(110 * time.Millisecond) // Longer than initial 60ms LeaseTTL!
+			close(halfway)
+			<-proceed
+			return gateway.CallResult{Content: "completed-long-op"}, nil
+		},
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		res, err := gw.CallTool(context.Background(), "long_active_op", gateway.CallContext{
+			IdempotencyKey: "k-active-renew",
+			LeaseEpoch:     1,
+		}, nil)
+		if err == nil && res.Content != "completed-long-op" {
+			err = errors.New("unexpected content: " + res.Content)
+		}
+		errCh <- err
+	}()
+
+	<-halfway
+	// Even past the initial 60ms TTL, the handler is actively executing ("正在执行"),
+	// so Reaper must reap 0 records and epoch=2 must still receive ErrIdempotencyInProgress!
+	reaped, err := gw.ReapExpiredIdempotency(context.Background())
+	if err != nil || reaped != 0 {
+		t.Fatalf("expected 0 reaped while actively executing, got reaped=%d err=%v", reaped, err)
+	}
+	if _, err := gw.CallTool(context.Background(), "long_active_op", gateway.CallContext{
+		IdempotencyKey: "k-active-renew",
+		LeaseEpoch:     2,
+	}, nil); !errors.Is(err, gateway.ErrIdempotencyInProgress) {
+		t.Fatalf("expected ErrIdempotencyInProgress while actively executing, got %v", err)
+	}
+
+	close(proceed)
+	if err := <-errCh; err != nil {
+		t.Fatalf("active tool execution failed: %v", err)
 	}
 }
