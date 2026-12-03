@@ -62,6 +62,8 @@ const (
 	// SessionServiceCancelSessionProcedure is the procedure name of the SessionService's CancelSession
 	// RPC.
 	SessionServiceCancelSessionProcedure = "/kepler.v1.SessionService/CancelSession"
+	// SessionServiceCancelTaskProcedure is the procedure name of the SessionService's CancelTask RPC.
+	SessionServiceCancelTaskProcedure = "/kepler.v1.SessionService/CancelTask"
 	// SessionServiceStreamEventsProcedure is the procedure name of the SessionService's StreamEvents
 	// RPC.
 	SessionServiceStreamEventsProcedure = "/kepler.v1.SessionService/StreamEvents"
@@ -435,6 +437,13 @@ var (
 			Procedure:  SessionServiceCancelSessionProcedure,
 		}
 	})
+	sessionServiceCancelTaskSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_kepler_v1_runtime_proto.Services().ByName("SessionService").Methods().ByName("CancelTask"),
+			Procedure:  SessionServiceCancelTaskProcedure,
+		}
+	})
 	sessionServiceStreamEventsSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeServer,
@@ -453,6 +462,7 @@ type SessionServiceClient interface {
 	ResolveApproval(context.Context, *v1.ResolveApprovalRequest) (*v1.ResolveApprovalResponse, error)
 	ResumeSession(context.Context, *v1.ResumeSessionRequest) (*v1.ResumeSessionResponse, error)
 	CancelSession(context.Context, *v1.CancelSessionRequest) (*v1.CancelSessionResponse, error)
+	CancelTask(context.Context, *v1.CancelTaskRequest) (*v1.CancelTaskResponse, error)
 	StreamEvents(context.Context, *v1.StreamEventsRequest) (SessionServiceStreamEventsClientStream, error)
 }
 
@@ -492,6 +502,7 @@ type SessionServiceHandler interface {
 	ResolveApproval(context.Context, *v1.ResolveApprovalRequest) (*v1.ResolveApprovalResponse, error)
 	ResumeSession(context.Context, *v1.ResumeSessionRequest) (*v1.ResumeSessionResponse, error)
 	CancelSession(context.Context, *v1.CancelSessionRequest) (*v1.CancelSessionResponse, error)
+	CancelTask(context.Context, *v1.CancelTaskRequest) (*v1.CancelTaskResponse, error)
 	StreamEvents(context.Context, *v1.StreamEventsRequest, SessionServiceStreamEventsServerStream) error
 }
 
@@ -507,6 +518,7 @@ func RegisterSessionServiceHandler(server *connect.Server, svc SessionServiceHan
 		connect.Method{Spec: sessionServiceResolveApprovalSpec(), Handler: adapter.resolveApproval},
 		connect.Method{Spec: sessionServiceResumeSessionSpec(), Handler: adapter.resumeSession},
 		connect.Method{Spec: sessionServiceCancelSessionSpec(), Handler: adapter.cancelSession},
+		connect.Method{Spec: sessionServiceCancelTaskSpec(), Handler: adapter.cancelTask},
 		connect.Method{Spec: sessionServiceStreamEventsSpec(), Handler: adapter.streamEvents},
 	)
 }
@@ -556,6 +568,10 @@ func (UnimplementedSessionServiceHandler) ResumeSession(context.Context, *v1.Res
 
 func (UnimplementedSessionServiceHandler) CancelSession(context.Context, *v1.CancelSessionRequest) (*v1.CancelSessionResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "kepler.v1.SessionService.CancelSession is not implemented")
+}
+
+func (UnimplementedSessionServiceHandler) CancelTask(context.Context, *v1.CancelTaskRequest) (*v1.CancelTaskResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "kepler.v1.SessionService.CancelTask is not implemented")
 }
 
 func (UnimplementedSessionServiceHandler) StreamEvents(context.Context, *v1.StreamEventsRequest, SessionServiceStreamEventsServerStream) error {
@@ -617,6 +633,14 @@ func (c *sessionServiceClient) ResumeSession(ctx context.Context, req *v1.Resume
 func (c *sessionServiceClient) CancelSession(ctx context.Context, req *v1.CancelSessionRequest) (*v1.CancelSessionResponse, error) {
 	var res v1.CancelSessionResponse
 	if err := c.client.CallUnary(ctx, sessionServiceCancelSessionSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *sessionServiceClient) CancelTask(ctx context.Context, req *v1.CancelTaskRequest) (*v1.CancelTaskResponse, error) {
+	var res v1.CancelTaskResponse
+	if err := c.client.CallUnary(ctx, sessionServiceCancelTaskSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -710,6 +734,18 @@ func (h sessionServiceHandler) cancelSession(ctx context.Context, _ connect.Spec
 		return err
 	}
 	res, err := h.svc.CancelSession(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h sessionServiceHandler) cancelTask(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CancelTaskRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CancelTask(ctx, &req)
 	if err != nil {
 		return err
 	}
