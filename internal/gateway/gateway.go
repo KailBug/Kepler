@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 	"sync"
 	"time"
@@ -19,20 +20,110 @@ const maxAuditPreviewBytes = 1024
 
 // Gateway coordinates tool registration, policy enforcement, secret redaction, idempotency, and audit logging.
 type Gateway struct {
-	store   Store
-	mu      sync.RWMutex
-	tools   map[string]Tool
-	secrets []string
-	policy  controlplane.PolicyEngine
+	store         Store
+	renewInterval time.Duration
+	mu            sync.RWMutex
+	tools         map[string]Tool
+	secrets       []string
+	policy        controlplane.PolicyEngine
 }
 
 func New(store Store) *Gateway {
 	if store == nil {
 		store = NewMemoryStore()
 	}
+	ttl := DefaultIdempotencyLeaseTTL
+	if provider, ok := store.(interface{ LeaseTTL() time.Duration }); ok && provider.LeaseTTL() > 0 {
+		ttl = provider.LeaseTTL()
+	}
+	renewInterval := ttl / 3
+	if renewInterval < 10*time.Millisecond {
+		renewInterval = 10 * time.Millisecond
+	}
 	return &Gateway{
-		store: store,
-		tools: make(map[string]Tool),
+		store:         store,
+		renewInterval: renewInterval,
+		tools:         make(map[string]Tool),
+	}
+}
+
+// WithRenewInterval overrides the active tool execution lock renewal interval (useful in tests).
+func (g *Gateway) WithRenewInterval(d time.Duration) *Gateway {
+	if d > 0 {
+		g.renewInterval = d
+	}
+	return g
+}
+
+// ReapExpiredIdempotency deletes hanging in_progress idempotency locks whose lease has expired.
+func (g *Gateway) ReapExpiredIdempotency(ctx context.Context) (int64, error) {
+	return g.store.ReapExpiredIdempotency(ctx)
+}
+
+// StartReaper launches a background goroutine that periodically reaps expired in_progress locks.
+// Calling the returned stop function halts the reaper and waits for exit.
+func (g *Gateway) StartReaper(parent context.Context, interval time.Duration, logger *slog.Logger) func() {
+	if interval <= 0 {
+		interval = DefaultIdempotencyReapInterval
+	}
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				reaped, err := g.store.ReapExpiredIdempotency(ctx)
+				if err != nil && ctx.Err() == nil && logger != nil {
+					logger.Warn("idempotency reaper failed", "error", err)
+				} else if reaped > 0 && logger != nil {
+					logger.Info("reaped hanging idempotency locks", "count", reaped)
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
+
+func (g *Gateway) startLockRenewal(ctx context.Context, key string, leaseEpoch int64) func() {
+	renewCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	interval := g.renewInterval
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
+				ok, err := g.store.RenewIdempotency(renewCtx, key, leaseEpoch)
+				if err != nil || !ok {
+					return
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
 	}
 }
 
@@ -131,6 +222,7 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 		attribute.String("kepler.turn_id", call.TurnID),
 		attribute.String("kepler.tool_call_id", call.ToolCallID),
 		attribute.String("kepler.idempotency_key", call.IdempotencyKey),
+		attribute.Int64("kepler.lease_epoch", call.LeaseEpoch),
 	)
 
 	start := time.Now()
@@ -179,8 +271,9 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 	}
 
 	// 1. Idempotency check & reservation
+	var stopRenew func()
 	if call.IdempotencyKey != "" {
-		cached, acquired, err := g.store.BeginIdempotency(ctx, call.IdempotencyKey, toolName, call.SessionID, call.TurnID)
+		cached, acquired, err := g.store.BeginIdempotency(ctx, call, toolName)
 		if err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
@@ -205,15 +298,22 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 			})
 			return res, nil
 		}
+		if acquired {
+			stopRenew = g.startLockRenewal(ctx, call.IdempotencyKey, call.LeaseEpoch)
+			defer stopRenew()
+		}
 	}
 
 	// 2. Execute tool handler
 	res, execErr := tool.Handler(ctx, call, args)
+	if stopRenew != nil {
+		stopRenew()
+	}
 	durationMs := time.Since(start).Milliseconds()
 
 	if execErr != nil {
 		if call.IdempotencyKey != "" {
-			_ = g.store.AbortIdempotency(context.WithoutCancel(ctx), call.IdempotencyKey)
+			_ = g.store.AbortIdempotency(context.WithoutCancel(ctx), call.IdempotencyKey, call.LeaseEpoch)
 		}
 		errMsg := Redact(execErr.Error(), secrets)
 		span.SetAttributes(attribute.String("kepler.tool.status", "error"))
@@ -238,7 +338,7 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 	// 3. Scrub secrets from result, commit idempotency cache, and persist audit entry
 	res.Content = Redact(res.Content, secrets)
 	if call.IdempotencyKey != "" {
-		_ = g.store.FinishIdempotency(context.WithoutCancel(ctx), call.IdempotencyKey, res)
+		_ = g.store.FinishIdempotency(context.WithoutCancel(ctx), call.IdempotencyKey, call.LeaseEpoch, res)
 	}
 
 	status := "ok"
