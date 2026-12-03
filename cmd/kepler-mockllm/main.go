@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/KailBug/Kepler/internal/mockllm"
+	"github.com/KailBug/Kepler/internal/telemetry"
 )
 
 type cliConfig struct {
@@ -20,6 +21,7 @@ type cliConfig struct {
 	models          []string
 	scenariosPath   string
 	defaultScenario string
+	otlpEndpoint    string
 	chunkSize       int
 	chunkDelay      time.Duration
 	fault           mockllm.FaultConfig
@@ -31,6 +33,7 @@ func loadConfig(args []string) (cliConfig, error) {
 	defaultModelsRaw := envOrDefault("KEPLER_MOCKLLM_MODELS", strings.Join(mockllm.DefaultModels, ","))
 	defaultScenariosPath := strings.TrimSpace(os.Getenv("KEPLER_MOCKLLM_SCENARIOS"))
 	defaultScenarioName := strings.TrimSpace(os.Getenv("KEPLER_MOCKLLM_DEFAULT_SCENARIO"))
+	defaultOTLP := envOrDefault("KEPLER_MOCKLLM_OTLP_ENDPOINT", os.Getenv("KEPLER_OTLP_ENDPOINT"))
 	defaultChunkSize := envInt("KEPLER_MOCKLLM_CHUNK_SIZE", mockllm.DefaultChunkSize)
 	defaultChunkDelay := envDuration("KEPLER_MOCKLLM_CHUNK_DELAY", 0)
 
@@ -53,6 +56,7 @@ func loadConfig(args []string) (cliConfig, error) {
 		modelsRaw       = fs.String("models", defaultModelsRaw, "comma-separated list of advertised model IDs")
 		scenariosPath   = fs.String("scenarios", defaultScenariosPath, "optional YAML/JSON scenario file or directory")
 		defaultScenario = fs.String("default-scenario", defaultScenarioName, "optional default scenario name when no header/model matches")
+		otlpEndpoint    = fs.String("otlp-endpoint", defaultOTLP, "optional OTLP HTTP endpoint (e.g. http://127.0.0.1:4318)")
 		chunkSize       = fs.Int("chunk-size", defaultChunkSize, "number of runes per SSE delta chunk")
 		chunkDelay      = fs.Duration("chunk-delay", defaultChunkDelay, "optional delay between SSE chunks (e.g. 10ms)")
 		seed            = fs.Int64("seed", defaultSeed, "deterministic PRNG seed for fault injection")
@@ -83,6 +87,7 @@ func loadConfig(args []string) (cliConfig, error) {
 		models:          models,
 		scenariosPath:   strings.TrimSpace(*scenariosPath),
 		defaultScenario: strings.TrimSpace(*defaultScenario),
+		otlpEndpoint:    strings.TrimSpace(*otlpEndpoint),
 		chunkSize:       *chunkSize,
 		chunkDelay:      *chunkDelay,
 		fault: mockllm.FaultConfig{
@@ -184,18 +189,30 @@ func main() {
 		os.Exit(2)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	tel := telemetry.NewModule(telemetry.Options{
+		ServiceName:  "kepler-mockllm",
+		OTLPEndpoint: cfg.otlpEndpoint,
+		Logger:       logger,
+	})
+	if err := tel.Start(ctx); err != nil {
+		logger.Error("telemetry init failed", "error", err)
+		os.Exit(1)
+	}
+
 	srv, err := buildServer(cfg, logger)
 	if err != nil {
 		logger.Error("kepler-mockllm init failed", "error", err)
 		os.Exit(1)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	if err := srv.Start(ctx); err != nil {
 		logger.Error("kepler-mockllm startup failed", "error", err)
 		os.Exit(1)
 	}
+	logger.Info("kepler-mockllm ready", "addr", srv.Addr(), "seed", cfg.fault.Seed, "scenarios", cfg.scenariosPath)
 
 	<-ctx.Done()
 	logger.Info("shutting down kepler-mockllm...")
@@ -204,6 +221,9 @@ func main() {
 	if err := srv.Stop(shutdownCtx); err != nil {
 		logger.Error("kepler-mockllm shutdown error", "error", err)
 		os.Exit(1)
+	}
+	if err := tel.Stop(shutdownCtx); err != nil {
+		logger.Warn("telemetry shutdown error", "error", err)
 	}
 	logger.Info("kepler-mockllm stopped cleanly")
 }
