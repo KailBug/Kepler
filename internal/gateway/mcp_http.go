@@ -137,6 +137,7 @@ func (g *Gateway) MCPHandler() http.Handler {
 					SessionID      string `json:"sessionId"`
 					TurnID         string `json:"turnId"`
 					ToolCallID     string `json:"toolCallId"`
+					LeaseEpoch     int64  `json:"leaseEpoch"`
 					Traceparent    string `json:"traceparent"`
 				} `json:"_meta"`
 			}
@@ -145,11 +146,19 @@ func (g *Gateway) MCPHandler() http.Handler {
 				return
 			}
 
+			leaseEpoch := params.Meta.LeaseEpoch
+			if rawEpoch := strings.TrimSpace(r.Header.Get("X-Kepler-Lease-Epoch")); rawEpoch != "" {
+				if v, err := strconv.ParseInt(rawEpoch, 10, 64); err == nil && v > 0 {
+					leaseEpoch = v
+				}
+			}
+
 			callCtx := CallContext{
 				IdempotencyKey: firstNonEmpty(r.Header.Get("Idempotency-Key"), params.Meta.IdempotencyKey),
 				SessionID:      firstNonEmpty(r.Header.Get("X-Kepler-Session-Id"), params.Meta.SessionID),
 				TurnID:         firstNonEmpty(r.Header.Get("X-Kepler-Turn-Id"), params.Meta.TurnID),
 				ToolCallID:     firstNonEmpty(r.Header.Get("X-Kepler-Tool-Call-Id"), params.Meta.ToolCallID),
+				LeaseEpoch:     leaseEpoch,
 			}
 
 			// Propagate W3C trace context from JSON-RPC _meta.traceparent (preferred per-call) or HTTP header.
@@ -165,6 +174,8 @@ func (g *Gateway) MCPHandler() http.Handler {
 					writeRPCError(w, http.StatusOK, req.ID, -32602, err.Error())
 				case errors.Is(err, ErrIdempotencyInProgress):
 					writeRPCError(w, http.StatusConflict, req.ID, -32001, err.Error())
+				case errors.Is(err, ErrIdempotencyStaleEpoch):
+					writeRPCError(w, http.StatusConflict, req.ID, -32002, err.Error())
 				default:
 					writeRPCError(w, http.StatusOK, req.ID, -32000, err.Error())
 				}
