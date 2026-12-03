@@ -145,6 +145,7 @@ type Store interface {
 	RegisterWorker(ctx context.Context, reg WorkerRegistration) error
 	HeartbeatWorker(ctx context.Context, workerID string, activeTasks int32) error
 	ListWorkers(ctx context.Context) ([]WorkerInfo, error)
+	ListCancelledTasks(ctx context.Context, workerID string) ([]string, error)
 	AcquireTask(ctx context.Context, workerID string, leaseTTL time.Duration) (*AcquiredTask, error)
 	RenewLease(ctx context.Context, taskID, leaseID string, epoch int64, leaseTTL time.Duration) (Lease, error)
 	CompleteTask(ctx context.Context, taskID, leaseID string, epoch int64) error
