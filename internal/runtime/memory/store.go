@@ -355,17 +355,35 @@ func (s *Store) CancelSession(_ context.Context, sessionID string) error {
 		return runtime.ErrNotFound
 	}
 	now := s.nowMs()
-	for _, task := range s.tasks {
+	cancelledTurnID := ""
+	cancelledAny := false
+	for _, id := range s.taskSeq {
+		task := s.tasks[id]
 		if task.SessionID == sessionID && (task.Status == runtime.TaskStatusPending || task.Status == runtime.TaskStatusLeased) {
 			task.Status = runtime.TaskStatusCancelled
 			task.CancelRequestedAtMs = now
 			task.Lease.CancelRequested = true
 			task.UpdatedAtMs = now
+			cancelledAny = true
+			if cancelledTurnID == "" {
+				cancelledTurnID = task.TurnID
+			}
 		}
 	}
-	sess.Status = runtime.SessionStatusIdle
-	sess.ActiveWorkerID = ""
-	sess.UpdatedAtMs = now
+	if cancelledAny || sess.Status != runtime.SessionStatusIdle {
+		turnID := cancelledTurnID
+		if turnID == "" {
+			if evs := s.events[sessionID]; len(evs) > 0 {
+				turnID = evs[len(evs)-1].TurnID
+			} else {
+				turnID = uuid.NewString()
+			}
+		}
+		s.appendTurnCancelledLocked(sess, turnID, now)
+		sess.Status = runtime.SessionStatusIdle
+		sess.ActiveWorkerID = ""
+		sess.UpdatedAtMs = now
+	}
 	return nil
 }
 
@@ -387,12 +405,46 @@ func (s *Store) CancelTask(_ context.Context, taskID string) error {
 	task.CancelRequestedAtMs = now
 	task.Lease.CancelRequested = true
 	task.UpdatedAtMs = now
-	if sess, ok := s.sessions[task.SessionID]; ok && sess.Status == runtime.SessionStatusRunning {
-		sess.Status = runtime.SessionStatusIdle
-		sess.ActiveWorkerID = ""
+	if sess, ok := s.sessions[task.SessionID]; ok {
+		s.appendTurnCancelledLocked(sess, task.TurnID, now)
+		if sess.Status == runtime.SessionStatusRunning {
+			sess.Status = runtime.SessionStatusIdle
+			sess.ActiveWorkerID = ""
+		}
 		sess.UpdatedAtMs = now
 	}
 	return nil
+}
+
+func (s *Store) appendTurnCancelledLocked(sess *runtime.Session, turnID string, now int64) {
+	payload, _ := json.Marshal(map[string]string{
+		"status": "cancelled",
+		"error":  "cancelled by user",
+	})
+	sess.LastSeq++
+	s.events[sess.ID] = append(s.events[sess.ID], runtime.Event{
+		ID:        uuid.NewString(),
+		Seq:       sess.LastSeq,
+		SessionID: sess.ID,
+		TurnID:    turnID,
+		Type:      "turn-ended",
+		Payload:   payload,
+		TsMs:      now,
+	})
+}
+
+func (s *Store) ListCancelledTasks(_ context.Context, workerID string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowMs()
+	var out []string
+	for _, id := range s.taskSeq {
+		task := s.tasks[id]
+		if task.WorkerID == workerID && task.Status == runtime.TaskStatusCancelled && task.Lease.ExpiresAtMs > now {
+			out = append(out, task.ID)
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) AcquireTask(_ context.Context, workerID string, leaseTTL time.Duration) (*runtime.AcquiredTask, error) {
@@ -463,11 +515,20 @@ func (s *Store) RenewLease(_ context.Context, taskID, leaseID string, epoch int6
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	task, ok := s.tasks[taskID]
-	if !ok || task.Status != runtime.TaskStatusLeased || task.Lease.LeaseID != leaseID || task.Lease.Epoch != epoch {
+	if !ok || task.Lease.LeaseID != leaseID || task.Lease.Epoch != epoch {
+		return runtime.Lease{}, runtime.ErrStaleEpoch
+	}
+	if task.Status == runtime.TaskStatusCancelled {
+		lease := task.Lease
+		lease.CancelRequested = true
+		return lease, nil
+	}
+	if task.Status != runtime.TaskStatusLeased {
 		return runtime.Lease{}, runtime.ErrStaleEpoch
 	}
 	now := s.nowMs()
 	task.Lease.ExpiresAtMs = now + leaseTTL.Milliseconds()
+	task.Lease.CancelRequested = task.CancelRequestedAtMs > 0
 	task.UpdatedAtMs = now
 	return task.Lease, nil
 }
@@ -480,14 +541,32 @@ func (s *Store) AppendEvents(_ context.Context, sessionID, leaseID string, epoch
 		return 0, runtime.ErrNotFound
 	}
 	now := s.nowMs()
-	var activeTask *runtime.Task
+	var (
+		activeTask        *runtime.Task
+		cancelledMatching bool
+	)
 	for _, task := range s.tasks {
-		if task.SessionID == sessionID && task.Status == runtime.TaskStatusLeased {
+		if task.SessionID != sessionID {
+			continue
+		}
+		if task.Status == runtime.TaskStatusLeased {
 			activeTask = task
 			break
 		}
+		if task.Status == runtime.TaskStatusCancelled && task.Lease.LeaseID == leaseID && task.Lease.Epoch == epoch {
+			cancelledMatching = true
+		}
 	}
-	if activeTask == nil || activeTask.Lease.LeaseID != leaseID || activeTask.Lease.Epoch != epoch || activeTask.Lease.ExpiresAtMs <= now {
+	if activeTask == nil {
+		if cancelledMatching {
+			return 0, runtime.ErrTaskCancelled
+		}
+		return 0, runtime.ErrStaleEpoch
+	}
+	if activeTask.Lease.LeaseID != leaseID || activeTask.Lease.Epoch != epoch || activeTask.Lease.ExpiresAtMs <= now {
+		if cancelledMatching {
+			return 0, runtime.ErrTaskCancelled
+		}
 		return 0, runtime.ErrStaleEpoch
 	}
 
@@ -536,7 +615,13 @@ func (s *Store) FailTask(_ context.Context, taskID, leaseID string, epoch int64,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	task, ok := s.tasks[taskID]
-	if !ok || task.Status != runtime.TaskStatusLeased || task.Lease.LeaseID != leaseID || task.Lease.Epoch != epoch {
+	if !ok || task.Lease.LeaseID != leaseID || task.Lease.Epoch != epoch {
+		return runtime.ErrStaleEpoch
+	}
+	if task.Status == runtime.TaskStatusCancelled {
+		return runtime.ErrTaskCancelled
+	}
+	if task.Status != runtime.TaskStatusLeased {
 		return runtime.ErrStaleEpoch
 	}
 	now := s.nowMs()
@@ -611,7 +696,13 @@ func (s *Store) finishTask(taskID, leaseID string, epoch int64, taskStatus, sess
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	task, ok := s.tasks[taskID]
-	if !ok || task.Status != runtime.TaskStatusLeased || task.Lease.LeaseID != leaseID || task.Lease.Epoch != epoch {
+	if !ok || task.Lease.LeaseID != leaseID || task.Lease.Epoch != epoch {
+		return runtime.ErrStaleEpoch
+	}
+	if task.Status == runtime.TaskStatusCancelled {
+		return runtime.ErrTaskCancelled
+	}
+	if task.Status != runtime.TaskStatusLeased {
 		return runtime.ErrStaleEpoch
 	}
 	now := s.nowMs()
