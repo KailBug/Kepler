@@ -1,0 +1,20 @@
+name: chaos-side-effect
+description: "混沌压测用多步剧本：两次带幂等保护的工具调用后给出收尾确认"
+model: mock-chaos
+scope: turn
+on_exhausted: repeat_last
+chunk_size: 12
+steps:
+  - content: ""
+    tool_calls:
+      - name: python_exec
+        arguments:
+          code: "print('step-1-ok')"
+  - content: ""
+    tool_calls:
+      - name: http_proxy
+        arguments:
+          target: chaos
+          method: POST
+          path: /tick
+  - content: "chaos-done:{{tool[0]}}:{{tool[1]}}"
