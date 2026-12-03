@@ -142,3 +142,70 @@ func TestSessionRESTAndSSE(t *testing.T) {
 		t.Fatalf("expected live assistant event seq=2, got frames: %+v", frames)
 	}
 }
+
+func TestSessionAndTaskCancelRESTAndSSE(t *testing.T) {
+	store := memory.New()
+	bc := runtime.NewBroadcaster()
+	srv := api.NewServer("127.0.0.1:0", func() []string { return []string{"runtime", "api"} }, nil)
+	api.MountSessionRoutes(srv.Mux(), api.SessionRoutesOptions{
+		Store:       store,
+		Broadcaster: bc,
+	})
+	ts := httptest.NewServer(srv.Mux())
+	defer ts.Close()
+
+	sess, err := store.CreateSession(context.Background(), "demo-cancel")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	_, _, task, err := store.SubmitUserMessage(context.Background(), sess.ID, "会被取消的任务")
+	if err != nil {
+		t.Fatalf("SubmitUserMessage: %v", err)
+	}
+	acq, err := store.AcquireTask(context.Background(), "w-rest", 10*time.Second)
+	if err != nil || acq == nil {
+		t.Fatalf("AcquireTask: acq=%v err=%v", acq, err)
+	}
+
+	// Trigger POST /api/sessions/{id}/cancel while SSE is listening from seq=1.
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		resp, err := http.Post(ts.URL+"/api/sessions/"+sess.ID+"/cancel", "application/json", nil)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+
+	frames := readSSEUntil(t, ts.URL+"/api/sessions/"+sess.ID+"/events", "1", func(f sseFrame) bool {
+		return f.Event == "status" && f.Data["status"] == "idle"
+	})
+	var gotCancelled bool
+	for _, f := range frames {
+		if f.Event == "event" && f.Data["type"] == "turn-ended" && f.Data["status"] == "cancelled" {
+			gotCancelled = true
+		}
+	}
+	if !gotCancelled {
+		t.Fatalf("expected turn-ended(cancelled) SSE frame, got %+v", frames)
+	}
+
+	lease, err := store.RenewLease(context.Background(), task.ID, acq.Task.Lease.LeaseID, acq.Task.Lease.Epoch, 10*time.Second)
+	if err != nil || !lease.CancelRequested {
+		t.Fatalf("expected CancelRequested=true on RenewLease after REST cancel, got lease=%+v err=%v", lease, err)
+	}
+
+	// Also verify POST /api/tasks/{id}/cancel on a second task.
+	_, _, task2, err := store.SubmitUserMessage(context.Background(), sess.ID, "按任务ID取消")
+	if err != nil {
+		t.Fatalf("SubmitUserMessage(2): %v", err)
+	}
+	resp, err := http.Post(ts.URL+"/api/tasks/"+task2.ID+"/cancel", "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /api/tasks/{id}/cancel: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+	gotTask2, err := store.GetTask(context.Background(), task2.ID)
+	if err != nil || gotTask2.Status != runtime.TaskStatusCancelled {
+		t.Fatalf("expected task2 cancelled, got %+v err=%v", gotTask2, err)
+	}
+}
