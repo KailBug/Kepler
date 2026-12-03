@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/KailBug/Kepler/internal/gateway"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -24,7 +25,10 @@ func TestPostgresGatewayStore(t *testing.T) {
 	}
 	t.Cleanup(pool.Close)
 
-	store := gateway.NewPostgresStore(pool)
+	now := time.Now()
+	store := gateway.NewPostgresStore(pool).
+		WithClock(func() time.Time { return now }).
+		WithLeaseTTL(30 * time.Second)
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate(1): %v", err)
 	}
@@ -36,7 +40,8 @@ func TestPostgresGatewayStore(t *testing.T) {
 	}
 
 	// 1. Reserve key -> verify lease_expires_at_ms > 0 -> in_progress conflict -> finish -> lease_expires_at_ms == 0 -> cache hit
-	cached, acquired, err := store.BeginIdempotency(ctx, "pg-key-1", "python_exec", "s1", "t1")
+	call1 := gateway.CallContext{IdempotencyKey: "pg-key-1", SessionID: "s1", TurnID: "t1", LeaseEpoch: 1}
+	cached, acquired, err := store.BeginIdempotency(ctx, call1, "python_exec")
 	if err != nil || !acquired || cached != nil {
 		t.Fatalf("BeginIdempotency(1): cached=%v acquired=%v err=%v", cached, acquired, err)
 	}
@@ -44,34 +49,92 @@ func TestPostgresGatewayStore(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT lease_expires_at_ms FROM tool_idempotency WHERE idempotency_key = $1`, "pg-key-1").Scan(&leaseExpiresAtMs); err != nil || leaseExpiresAtMs <= 0 {
 		t.Fatalf("expected positive lease_expires_at_ms while in_progress, got %d (err=%v)", leaseExpiresAtMs, err)
 	}
-	if _, _, err := store.BeginIdempotency(ctx, "pg-key-1", "python_exec", "s1", "t1"); !errors.Is(err, gateway.ErrIdempotencyInProgress) {
+	if _, _, err := store.BeginIdempotency(ctx, call1, "python_exec"); !errors.Is(err, gateway.ErrIdempotencyInProgress) {
 		t.Fatalf("expected ErrIdempotencyInProgress, got %v", err)
 	}
-	if err := store.FinishIdempotency(ctx, "pg-key-1", gateway.CallResult{Content: "42"}); err != nil {
+	if err := store.FinishIdempotency(ctx, "pg-key-1", 1, gateway.CallResult{Content: "42"}); err != nil {
 		t.Fatalf("FinishIdempotency: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT lease_expires_at_ms FROM tool_idempotency WHERE idempotency_key = $1`, "pg-key-1").Scan(&leaseExpiresAtMs); err != nil || leaseExpiresAtMs != 0 {
 		t.Fatalf("expected lease_expires_at_ms reset to 0 on finish, got %d (err=%v)", leaseExpiresAtMs, err)
 	}
-	cached, acquired, err = store.BeginIdempotency(ctx, "pg-key-1", "python_exec", "s1", "t1")
+	cached, acquired, err = store.BeginIdempotency(ctx, call1, "python_exec")
 	if err != nil || acquired || cached == nil || cached.Content != "42" {
 		t.Fatalf("BeginIdempotency(hit): cached=%+v acquired=%v err=%v", cached, acquired, err)
 	}
 
-	// 2. Abort releases key for retry
-	_, acquired, err = store.BeginIdempotency(ctx, "pg-key-abort", "python_exec", "s1", "t1")
+	// 2. Abort releases key for retry; zombie epoch Abort is ignored
+	callAbort := gateway.CallContext{IdempotencyKey: "pg-key-abort", SessionID: "s1", TurnID: "t1", LeaseEpoch: 2}
+	_, acquired, err = store.BeginIdempotency(ctx, callAbort, "python_exec")
 	if err != nil || !acquired {
 		t.Fatalf("BeginIdempotency(abort): acquired=%v err=%v", acquired, err)
 	}
-	if err := store.AbortIdempotency(ctx, "pg-key-abort"); err != nil {
-		t.Fatalf("AbortIdempotency: %v", err)
+	if err := store.AbortIdempotency(ctx, "pg-key-abort", 1); err != nil {
+		t.Fatalf("AbortIdempotency(stale epoch=1): %v", err)
 	}
-	_, acquired, err = store.BeginIdempotency(ctx, "pg-key-abort", "python_exec", "s1", "t1")
+	if _, _, err := store.BeginIdempotency(ctx, callAbort, "python_exec"); !errors.Is(err, gateway.ErrIdempotencyInProgress) {
+		t.Fatalf("stale AbortIdempotency should not release epoch=2 lock, got %v", err)
+	}
+	if err := store.AbortIdempotency(ctx, "pg-key-abort", 2); err != nil {
+		t.Fatalf("AbortIdempotency(epoch=2): %v", err)
+	}
+	_, acquired, err = store.BeginIdempotency(ctx, callAbort, "python_exec")
 	if err != nil || !acquired {
 		t.Fatalf("BeginIdempotency(retry): acquired=%v err=%v", acquired, err)
 	}
+	_ = store.AbortIdempotency(ctx, "pg-key-abort", 2)
 
-	// 3. Audit log write + filtered read
+	// 3. Hanging lock expiry + higher epoch takeover + Reaper cleanup
+	_, acquired, err = store.BeginIdempotency(ctx, gateway.CallContext{
+		IdempotencyKey: "pg-key-hang",
+		SessionID:      "s1",
+		TurnID:         "t1",
+		LeaseEpoch:     1,
+	}, "python_exec")
+	if err != nil || !acquired {
+		t.Fatalf("BeginIdempotency(hang, epoch=1): %v", err)
+	}
+	// Before expiry: even higher epoch=2 gets ErrIdempotencyInProgress.
+	now = now.Add(10 * time.Second)
+	if _, _, err := store.BeginIdempotency(ctx, gateway.CallContext{
+		IdempotencyKey: "pg-key-hang",
+		LeaseEpoch:     2,
+	}, "python_exec"); !errors.Is(err, gateway.ErrIdempotencyInProgress) {
+		t.Fatalf("expected ErrIdempotencyInProgress before expiry, got %v", err)
+	}
+	// Past expiry: epoch=1 gets ErrIdempotencyStaleEpoch, epoch=2 takes over!
+	now = now.Add(25 * time.Second)
+	if _, _, err := store.BeginIdempotency(ctx, gateway.CallContext{
+		IdempotencyKey: "pg-key-hang",
+		LeaseEpoch:     1,
+	}, "python_exec"); !errors.Is(err, gateway.ErrIdempotencyStaleEpoch) {
+		t.Fatalf("expected ErrIdempotencyStaleEpoch for zombie epoch=1, got %v", err)
+	}
+	_, acquired, err = store.BeginIdempotency(ctx, gateway.CallContext{
+		IdempotencyKey: "pg-key-hang",
+		SessionID:      "s1",
+		TurnID:         "t1",
+		LeaseEpoch:     2,
+	}, "python_exec")
+	if err != nil || !acquired {
+		t.Fatalf("expected takeover by epoch=2, got acquired=%v err=%v", acquired, err)
+	}
+	// Renew extends lock for epoch=2; after another 40s without renew, Reaper cleans it up.
+	if ok, err := store.RenewIdempotency(ctx, "pg-key-hang", 2); err != nil || !ok {
+		t.Fatalf("RenewIdempotency(epoch=2): ok=%v err=%v", ok, err)
+	}
+	now = now.Add(40 * time.Second)
+	reaped, err := store.ReapExpiredIdempotency(ctx)
+	if err != nil || reaped != 1 {
+		t.Fatalf("ReapExpiredIdempotency: reaped=%d err=%v, want 1", reaped, err)
+	}
+	// Completed key "pg-key-1" must still be present after Reaper!
+	cached, acquired, err = store.BeginIdempotency(ctx, call1, "python_exec")
+	if err != nil || acquired || cached == nil || cached.Content != "42" {
+		t.Fatalf("completed record missing after reaper: cached=%+v acquired=%v err=%v", cached, acquired, err)
+	}
+
+	// 4. Audit log write + filtered read
 	if err := store.RecordAudit(ctx, gateway.AuditEntry{
 		SessionID:      "s1",
 		TurnID:         "t1",
