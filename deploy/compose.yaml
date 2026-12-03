@@ -1,6 +1,7 @@
 # Kepler 本地开发依赖编排（按需启用 profile）
 #   核心存储（PostgreSQL）：docker compose --profile core up -d
 #   完整演示（PostgreSQL + Jaeger）：docker compose --profile core --profile observability up -d
+#   零成本压测（Mock LLM）：docker compose --profile mockllm up -d
 #   可选缓存（Redis，Month-2）：docker compose --profile core --profile cache up -d
 
 services:
@@ -41,6 +42,31 @@ services:
       - "16686:16686" # Jaeger UI
       - "4318:4318"   # OTLP HTTP（keplerd 与 Harness Worker 默认导出端口）
       # - "4317:4317" # OTLP gRPC（按需开启）
+
+  mockllm:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.mockllm
+    profiles: ["mockllm"]
+    environment:
+      KEPLER_MOCKLLM_ADDR: "0.0.0.0:18090"
+      KEPLER_MOCKLLM_SCENARIOS: "/etc/kepler/mockllm"
+      KEPLER_MOCKLLM_SEED: "${KEPLER_MOCKLLM_SEED:-42}"
+      KEPLER_MOCKLLM_RATE_429: "${KEPLER_MOCKLLM_RATE_429:-0}"
+      KEPLER_MOCKLLM_RATE_5XX: "${KEPLER_MOCKLLM_RATE_5XX:-0}"
+      KEPLER_MOCKLLM_RATE_DROP_STREAM: "${KEPLER_MOCKLLM_RATE_DROP_STREAM:-0}"
+      KEPLER_MOCKLLM_RATE_MALFORMED_JSON: "${KEPLER_MOCKLLM_RATE_MALFORMED_JSON:-0}"
+      KEPLER_MOCKLLM_RATE_TRUNCATE_ARGS: "${KEPLER_MOCKLLM_RATE_TRUNCATE_ARGS:-0}"
+      KEPLER_MOCKLLM_OTLP_ENDPOINT: "${KEPLER_MOCKLLM_OTLP_ENDPOINT:-}"
+    ports:
+      - "${KEPLER_MOCKLLM_PORT:-18090}:18090"
+    volumes:
+      - ./mockllm:/etc/kepler/mockllm:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:18090/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
   kepler_pg_data:
