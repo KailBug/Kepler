@@ -12,13 +12,15 @@ var (
 	ErrToolNotFound          = errors.New("tool not found")
 	ErrToolAlreadyRegistered = errors.New("tool already registered")
 	ErrIdempotencyInProgress = errors.New("idempotent tool call is already in progress")
+	ErrIdempotencyStaleEpoch = errors.New("stale lease epoch for idempotent tool call")
 )
 
 const (
 	IdempotencyStatusInProgress = "in_progress"
 	IdempotencyStatusCompleted  = "completed"
 
-	DefaultIdempotencyLeaseTTL = 2 * time.Minute
+	DefaultIdempotencyLeaseTTL     = 2 * time.Minute
+	DefaultIdempotencyReapInterval = 30 * time.Second
 )
 
 // ToolMetadata describes an MCP tool exposed by the Gateway.
@@ -80,11 +82,19 @@ type AuditFilter struct {
 
 // Store persists MCP Gateway idempotency state and audit logs.
 type Store interface {
-	// BeginIdempotency reserves key. If already completed, returns (cached, false, nil).
-	// If currently in progress, returns (nil, false, ErrIdempotencyInProgress).
-	BeginIdempotency(ctx context.Context, key, toolName, sessionID, turnID string) (cached *CallResult, acquired bool, err error)
-	FinishIdempotency(ctx context.Context, key string, result CallResult) error
-	AbortIdempotency(ctx context.Context, key string) error
+	// BeginIdempotency reserves call.IdempotencyKey under call.LeaseEpoch.
+	// - Completed record: returns (cached, false, nil).
+	// - Unexpired in_progress record ("actively executing"): returns (nil, false, ErrIdempotencyInProgress),
+	//   or ErrIdempotencyStaleEpoch if caller carries a strictly older positive epoch.
+	// - Expired in_progress record ("hanging"): allows takeover when call.LeaseEpoch > prevEpoch
+	//   (or when prevEpoch == 0), otherwise returns ErrIdempotencyStaleEpoch.
+	BeginIdempotency(ctx context.Context, call CallContext, toolName string) (cached *CallResult, acquired bool, err error)
+	// RenewIdempotency extends lease_expires_at_ms while a tool handler is actively executing.
+	RenewIdempotency(ctx context.Context, key string, leaseEpoch int64) (bool, error)
+	FinishIdempotency(ctx context.Context, key string, leaseEpoch int64, result CallResult) error
+	AbortIdempotency(ctx context.Context, key string, leaseEpoch int64) error
+	// ReapExpiredIdempotency deletes hanging in_progress records whose lease_expires_at_ms has passed.
+	ReapExpiredIdempotency(ctx context.Context) (int64, error)
 
 	RecordAudit(ctx context.Context, entry AuditEntry) error
 	ListAuditLogs(ctx context.Context, filter AuditFilter) ([]AuditEntry, error)
