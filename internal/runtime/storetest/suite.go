@@ -458,4 +458,103 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected dead-lettered task not to be scheduled again, got acq=%v err=%v", none, err)
 		}
 	})
+
+	t.Run("CancelLeasedTaskSignalsRenewAndHeartbeat", func(t *testing.T) {
+		ctx := context.Background()
+		store, advance := newStore(t)
+
+		if err := store.RegisterWorker(ctx, runtime.WorkerRegistration{
+			WorkerID: "worker-cancel",
+			Runtime:  "kepler-harness-ts",
+			Version:  "0.1.0",
+		}); err != nil {
+			t.Fatalf("RegisterWorker: %v", err)
+		}
+
+		sess, err := store.CreateSession(ctx, "agent-cancel")
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		turnID, _, task1, err := store.SubmitUserMessage(ctx, sess.ID, "运行中取消任务")
+		if err != nil {
+			t.Fatalf("SubmitUserMessage(1): %v", err)
+		}
+
+		acq, err := store.AcquireTask(ctx, "worker-cancel", 10*time.Second)
+		if err != nil || acq == nil {
+			t.Fatalf("AcquireTask(1): acq=%v err=%v", acq, err)
+		}
+
+		// Before cancel: RenewLease reports CancelRequested=false and ListCancelledTasks is empty.
+		lease, err := store.RenewLease(ctx, acq.Task.ID, acq.Task.Lease.LeaseID, acq.Task.Lease.Epoch, 10*time.Second)
+		if err != nil || lease.CancelRequested {
+			t.Fatalf("RenewLease before cancel: lease=%+v err=%v", lease, err)
+		}
+		if ids, err := store.ListCancelledTasks(ctx, "worker-cancel"); err != nil || len(ids) != 0 {
+			t.Fatalf("ListCancelledTasks before cancel: ids=%v err=%v", ids, err)
+		}
+
+		// CancelTask transitions task -> cancelled, session -> idle, appends turn-ended(cancelled).
+		advance(time.Second)
+		if err := store.CancelTask(ctx, task1.ID); err != nil {
+			t.Fatalf("CancelTask: %v", err)
+		}
+
+		gotTask, err := store.GetTask(ctx, task1.ID)
+		if err != nil || gotTask.Status != runtime.TaskStatusCancelled || gotTask.CancelRequestedAtMs <= 0 {
+			t.Fatalf("unexpected cancelled task1: task=%+v err=%v", gotTask, err)
+		}
+		gotSess, evs, err := store.GetSession(ctx, sess.ID)
+		if err != nil || gotSess.Status != runtime.SessionStatusIdle || len(evs) != 2 || evs[1].Type != "turn-ended" {
+			t.Fatalf("unexpected session/events after CancelTask: sess=%+v evs=%+v err=%v", gotSess, evs, err)
+		}
+		if !strings.Contains(string(evs[1].Payload), `"cancelled"`) {
+			t.Fatalf("expected cancelled turn-ended payload, got %s", evs[1].Payload)
+		}
+
+		// Active worker renewing lease receives CancelRequested=true; wrong epoch still gets ErrStaleEpoch.
+		cancelledLease, err := store.RenewLease(ctx, acq.Task.ID, acq.Task.Lease.LeaseID, acq.Task.Lease.Epoch, 10*time.Second)
+		if err != nil || !cancelledLease.CancelRequested {
+			t.Fatalf("RenewLease after cancel: lease=%+v err=%v", cancelledLease, err)
+		}
+		if _, err := store.RenewLease(ctx, acq.Task.ID, acq.Task.Lease.LeaseID, 99, 10*time.Second); !errors.Is(err, runtime.ErrStaleEpoch) {
+			t.Fatalf("RenewLease stale epoch after cancel expected ErrStaleEpoch, got %v", err)
+		}
+
+		// ListCancelledTasks reports task1 while within lease window, and clears once lease window expires.
+		ids, err := store.ListCancelledTasks(ctx, "worker-cancel")
+		if err != nil || len(ids) != 1 || ids[0] != task1.ID {
+			t.Fatalf("ListCancelledTasks after cancel: ids=%v err=%v", ids, err)
+		}
+
+		// Cancelled worker attempting to write events or finish task gets ErrTaskCancelled.
+		if _, err := store.AppendEvents(ctx, sess.ID, acq.Task.Lease.LeaseID, acq.Task.Lease.Epoch, []runtime.Event{{
+			TurnID:  turnID,
+			Type:    "assistant",
+			Payload: json.RawMessage(`{"text":"late"}`),
+		}}); !errors.Is(err, runtime.ErrTaskCancelled) {
+			t.Fatalf("AppendEvents on cancelled task expected ErrTaskCancelled, got %v", err)
+		}
+		if err := store.CompleteTask(ctx, acq.Task.ID, acq.Task.Lease.LeaseID, acq.Task.Lease.Epoch); !errors.Is(err, runtime.ErrTaskCancelled) {
+			t.Fatalf("CompleteTask on cancelled task expected ErrTaskCancelled, got %v", err)
+		}
+		if err := store.FailTask(ctx, acq.Task.ID, acq.Task.Lease.LeaseID, acq.Task.Lease.Epoch, "err", false); !errors.Is(err, runtime.ErrTaskCancelled) {
+			t.Fatalf("FailTask on cancelled task expected ErrTaskCancelled, got %v", err)
+		}
+
+		// Idempotent CancelSession when already idle must not append duplicate turn-ended events.
+		if err := store.CancelSession(ctx, sess.ID); err != nil {
+			t.Fatalf("CancelSession(idle idempotent): %v", err)
+		}
+		_, evsAfterIdleCancel, err := store.GetSession(ctx, sess.ID)
+		if err != nil || len(evsAfterIdleCancel) != 2 {
+			t.Fatalf("expected no duplicate event on idle CancelSession, got %d events (err=%v)", len(evsAfterIdleCancel), err)
+		}
+
+		// After lease expiry, ListCancelledTasks no longer lists task1.
+		advance(15 * time.Second)
+		if ids, err := store.ListCancelledTasks(ctx, "worker-cancel"); err != nil || len(ids) != 0 {
+			t.Fatalf("expected empty ListCancelledTasks after lease expiry, got ids=%v err=%v", ids, err)
+		}
+	})
 }
