@@ -203,8 +203,9 @@ type ResponsePlan struct {
 	FinishReason    string
 	ChunkSize       int
 	ChunkDelay      time.Duration
-	DropAfterChunks int  // > 0: flush N SSE chunks then abort stream before finish_reason/[DONE]
-	MalformedJSON   bool // true: write syntactically invalid JSON payload / SSE frame
+	DropAfterChunks int    // > 0: flush N SSE chunks then abort stream before finish_reason/[DONE]
+	MalformedJSON   bool   // true: write syntactically invalid JSON payload / SSE frame
+	InjectedFault   string // optional label recorded in metrics/OTel spans (e.g. "drop_stream")
 }
 
 // Responder turns an incoming OpenAI chat completion request into a ResponsePlan.
