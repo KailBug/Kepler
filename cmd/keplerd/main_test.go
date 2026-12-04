@@ -249,3 +249,64 @@ tools:
 	}
 	notFoundResp.Body.Close()
 }
+
+func TestKeplerdNotifierConfigValidation(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	for _, tc := range []struct {
+		name            string
+		storeBackend    string
+		notifierBackend string
+		wantErrContains string
+	}{
+		{
+			name:            "explicit local notifier starts cleanly",
+			storeBackend:    "memory",
+			notifierBackend: config.NotifierLocal,
+		},
+		{
+			name:            "pg notifier with memory store is rejected",
+			storeBackend:    "memory",
+			notifierBackend: config.NotifierPG,
+			wantErrContains: "requires KEPLER_STORE=postgres",
+		},
+		{
+			name:            "redis notifier reports not implemented",
+			storeBackend:    "memory",
+			notifierBackend: config.NotifierRedis,
+			wantErrContains: "not implemented",
+		},
+		{
+			name:            "unknown notifier is rejected",
+			storeBackend:    "memory",
+			notifierBackend: "kafka",
+			wantErrContains: "unsupported KEPLER_NOTIFIER",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Config{
+				HTTPAddr:        "127.0.0.1:0",
+				StoreBackend:    tc.storeBackend,
+				NotifierBackend: tc.notifierBackend,
+				SandboxRuntime:  "runc",
+				SandboxImage:    "python:3.12-alpine",
+				DockerCmd:       "docker",
+			}
+			reg, _, err := buildServer(cfg, logger)
+			if err != nil {
+				t.Fatalf("buildServer: %v", err)
+			}
+			startErr := reg.StartAll(context.Background())
+			if tc.wantErrContains == "" {
+				if startErr != nil {
+					t.Fatalf("StartAll unexpected error: %v", startErr)
+				}
+				t.Cleanup(func() { _ = reg.StopAll(context.Background()) })
+				return
+			}
+			if startErr == nil || !strings.Contains(startErr.Error(), tc.wantErrContains) {
+				t.Fatalf("StartAll err = %v, want containing %q", startErr, tc.wantErrContains)
+			}
+		})
+	}
+}
