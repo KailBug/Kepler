@@ -143,14 +143,14 @@ func TestWorkerServiceDeadLetterBroadcastsSessionUpdate(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	store := memory.New().WithClock(func() time.Time { return now }).WithMaxAttempts(1)
-	bc := runtime.NewBroadcaster()
+	notifier := runtime.NewLocalNotifier()
 	svc := runtime.NewWorkerService(store, runtime.WorkerServiceOptions{
 		LeaseTTL:     5 * time.Second,
 		PollInterval: 10 * time.Millisecond,
-		Broadcaster:  bc,
+		Notifier:     notifier,
 	})
 	sessSvc := runtime.NewSessionService(store, runtime.SessionServiceOptions{
-		Broadcaster:   bc,
+		Notifier:      notifier,
 		OnTaskCreated: svc.NotifyNewTask,
 	})
 
@@ -158,7 +158,7 @@ func TestWorkerServiceDeadLetterBroadcastsSessionUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	notifyCh, unsub := bc.Subscribe(sess.ID)
+	notifyCh, unsub := notifier.Subscribe(sess.ID)
 	defer unsub()
 
 	if _, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "单次尝试超时死信"); err != nil {
