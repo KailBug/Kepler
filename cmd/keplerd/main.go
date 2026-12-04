@@ -111,7 +111,7 @@ func validateNotifierConfig(storeBackend, notifierBackend string) error {
 		if storeBackend != "postgres" {
 			return fmt.Errorf("KEPLER_NOTIFIER=%q requires KEPLER_STORE=postgres (got %q)", notifierBackend, storeBackend)
 		}
-		return fmt.Errorf("KEPLER_NOTIFIER=%q is not implemented yet", notifierBackend)
+		return nil
 	case config.NotifierRedis:
 		return fmt.Errorf("KEPLER_NOTIFIER=%q is not implemented yet", notifierBackend)
 	default:
@@ -119,10 +119,22 @@ func validateNotifierConfig(storeBackend, notifierBackend string) error {
 	}
 }
 
-func (m *runtimeModule) initNotifier(_ context.Context, notifierBackend string) (runtime.Notifier, error) {
+func (m *runtimeModule) initNotifier(ctx context.Context, notifierBackend string) (runtime.Notifier, error) {
 	switch notifierBackend {
 	case config.NotifierLocal:
 		return runtime.NewLocalNotifier(), nil
+	case config.NotifierPG:
+		n, err := postgres.NewNotifier(m.pool, postgres.NotifierOptions{
+			Logger:              m.logger,
+			SkipPublishOnNotify: true, // postgres.Store already emits transactional pg_notify
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := n.Start(ctx); err != nil {
+			return nil, fmt.Errorf("start postgres notifier: %w", err)
+		}
+		return n, nil
 	default:
 		return nil, validateNotifierConfig(m.cfg.StoreBackend, notifierBackend)
 	}
