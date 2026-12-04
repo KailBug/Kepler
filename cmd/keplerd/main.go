@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -23,20 +25,28 @@ import (
 
 // runtimeModule manages the Durable Runtime store lifecycle and mounts Worker/Session services.
 type runtimeModule struct {
-	cfg         config.Config
-	srv         *api.Server
-	logger      *slog.Logger
-	pool        *pgxpool.Pool
-	store       runtime.Store
-	broadcaster *runtime.Broadcaster
-	worker      *runtime.WorkerService
-	sessions    *runtime.SessionService
+	cfg      config.Config
+	srv      *api.Server
+	logger   *slog.Logger
+	pool     *pgxpool.Pool
+	store    runtime.Store
+	notifier runtime.Notifier
+	worker   *runtime.WorkerService
+	sessions *runtime.SessionService
 }
 
 func (m *runtimeModule) Name() string        { return "runtime" }
 func (m *runtimeModule) Pool() *pgxpool.Pool { return m.pool }
 
 func (m *runtimeModule) Start(ctx context.Context) error {
+	notifierBackend := strings.ToLower(strings.TrimSpace(m.cfg.NotifierBackend))
+	if notifierBackend == "" {
+		notifierBackend = config.NotifierLocal
+	}
+	if err := validateNotifierConfig(m.cfg.StoreBackend, notifierBackend); err != nil {
+		return err
+	}
+
 	switch m.cfg.StoreBackend {
 	case "memory":
 		m.store = memory.New()
@@ -62,13 +72,23 @@ func (m *runtimeModule) Start(ctx context.Context) error {
 		return fmt.Errorf("unsupported KEPLER_STORE %q (expected postgres or memory)", m.cfg.StoreBackend)
 	}
 
-	m.broadcaster = runtime.NewBroadcaster()
+	notifier, err := m.initNotifier(ctx, notifierBackend)
+	if err != nil {
+		if m.pool != nil {
+			m.pool.Close()
+			m.pool = nil
+		}
+		return err
+	}
+	m.notifier = notifier
+	m.logger.Info("runtime notifier initialized", "backend", notifierBackend)
+
 	m.worker = runtime.NewWorkerService(m.store, runtime.WorkerServiceOptions{
-		LeaseTTL:    m.cfg.LeaseTTL,
-		Broadcaster: m.broadcaster,
+		LeaseTTL: m.cfg.LeaseTTL,
+		Notifier: m.notifier,
 	})
 	m.sessions = runtime.NewSessionService(m.store, runtime.SessionServiceOptions{
-		Broadcaster:   m.broadcaster,
+		Notifier:      m.notifier,
 		OnTaskCreated: m.worker.NotifyNewTask,
 	})
 
@@ -76,18 +96,53 @@ func (m *runtimeModule) Start(ctx context.Context) error {
 	keplerv1connect.RegisterSessionServiceHandler(m.srv.Connect(), m.sessions)
 	api.MountSessionRoutes(m.srv.Mux(), api.SessionRoutesOptions{
 		Store:            m.store,
-		Broadcaster:      m.broadcaster,
+		Notifier:         m.notifier,
 		OnTaskCreated:    m.worker.NotifyNewTask,
 		WorkerStaleAfter: max(30*time.Second, m.cfg.LeaseTTL),
 	})
 	return nil
 }
 
-func (m *runtimeModule) Stop(_ context.Context) error {
+func validateNotifierConfig(storeBackend, notifierBackend string) error {
+	switch notifierBackend {
+	case config.NotifierLocal:
+		return nil
+	case config.NotifierPG:
+		if storeBackend != "postgres" {
+			return fmt.Errorf("KEPLER_NOTIFIER=%q requires KEPLER_STORE=postgres (got %q)", notifierBackend, storeBackend)
+		}
+		return fmt.Errorf("KEPLER_NOTIFIER=%q is not implemented yet", notifierBackend)
+	case config.NotifierRedis:
+		return fmt.Errorf("KEPLER_NOTIFIER=%q is not implemented yet", notifierBackend)
+	default:
+		return fmt.Errorf("unsupported KEPLER_NOTIFIER %q (expected local, pg, or redis)", notifierBackend)
+	}
+}
+
+func (m *runtimeModule) initNotifier(_ context.Context, notifierBackend string) (runtime.Notifier, error) {
+	switch notifierBackend {
+	case config.NotifierLocal:
+		return runtime.NewLocalNotifier(), nil
+	default:
+		return nil, validateNotifierConfig(m.cfg.StoreBackend, notifierBackend)
+	}
+}
+
+func (m *runtimeModule) Stop(ctx context.Context) error {
+	var stopErr error
+	if stopper, ok := m.notifier.(interface{ Stop(context.Context) error }); ok {
+		if err := stopper.Stop(ctx); err != nil {
+			stopErr = err
+		}
+	} else if closer, ok := m.notifier.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			stopErr = err
+		}
+	}
 	if m.pool != nil {
 		m.pool.Close()
 	}
-	return nil
+	return stopErr
 }
 
 func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api.Server, error) {
