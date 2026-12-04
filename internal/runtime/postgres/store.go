@@ -450,10 +450,14 @@ func (s *Store) ResumeSession(ctx context.Context, sessionID string) (runtime.Ta
 	}
 	defer tx.Rollback(ctx)
 
-	var agentID, status string
+	var (
+		agentID string
+		status  string
+		lastSeq int64
+	)
 	err = tx.QueryRow(ctx, `
-		SELECT agent_id, status FROM sessions WHERE id = $1 FOR UPDATE
-	`, sessionID).Scan(&agentID, &status)
+		SELECT agent_id, status, last_seq FROM sessions WHERE id = $1 FOR UPDATE
+	`, sessionID).Scan(&agentID, &status, &lastSeq)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return runtime.Task{}, runtime.ErrNotFound
 	}
@@ -493,6 +497,9 @@ func (s *Store) ResumeSession(ctx context.Context, sessionID string) (runtime.Ta
 		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, max_attempts, created_at_ms, updated_at_ms)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
 	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, task.MaxAttempts, now); err != nil {
+		return runtime.Task{}, err
+	}
+	if err := notifyEvents(ctx, tx, sessionID, lastSeq); err != nil {
 		return runtime.Task{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1066,6 +1073,9 @@ func (s *Store) FailTask(ctx context.Context, taskID, leaseID string, epoch int6
 	`, runtime.SessionStatusIdle, now, sessionID); err != nil {
 		return err
 	}
+	if err := notifyEvents(ctx, tx, sessionID, lastSeq); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -1144,9 +1154,15 @@ func (s *Store) finishTask(ctx context.Context, taskID, leaseID string, epoch in
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE sessions SET status = $1, active_worker_id = '', updated_at_ms = $2 WHERE id = $3
-	`, sessionStatus, now, sessionID); err != nil {
+	var lastSeq int64
+	if err := tx.QueryRow(ctx, `
+		UPDATE sessions SET status = $1, active_worker_id = '', updated_at_ms = $2
+		WHERE id = $3
+		RETURNING last_seq
+	`, sessionStatus, now, sessionID).Scan(&lastSeq); err != nil {
+		return err
+	}
+	if err := notifyEvents(ctx, tx, sessionID, lastSeq); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
