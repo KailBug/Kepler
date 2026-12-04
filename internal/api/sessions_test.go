@@ -75,11 +75,11 @@ func readSSEUntil(t *testing.T, url, lastEventID string, stop func(sseFrame) boo
 
 func TestSessionRESTAndSSE(t *testing.T) {
 	store := memory.New()
-	bc := runtime.NewBroadcaster()
+	notifier := runtime.NewLocalNotifier()
 	srv := api.NewServer("127.0.0.1:0", func() []string { return []string{"runtime", "api"} }, nil)
 	api.MountSessionRoutes(srv.Mux(), api.SessionRoutesOptions{
-		Store:       store,
-		Broadcaster: bc,
+		Store:    store,
+		Notifier: notifier,
 	})
 	ts := httptest.NewServer(srv.Mux())
 	defer ts.Close()
@@ -118,9 +118,9 @@ func TestSessionRESTAndSSE(t *testing.T) {
 			Type:    "assistant",
 			Payload: json.RawMessage(`{"text":"world"}`),
 		}})
-		bc.Notify(sessID)
+		notifier.Notify(sessID)
 		_ = store.CompleteTask(ctx, acq.Task.ID, acq.Task.Lease.LeaseID, acq.Task.Lease.Epoch)
-		bc.Notify(sessID)
+		notifier.Notify(sessID)
 	}()
 
 	frames := readSSEUntil(t, ts.URL+"/api/sessions/"+sessID+"/events", "1", func(f sseFrame) bool {
@@ -145,11 +145,11 @@ func TestSessionRESTAndSSE(t *testing.T) {
 
 func TestSessionAndTaskCancelRESTAndSSE(t *testing.T) {
 	store := memory.New()
-	bc := runtime.NewBroadcaster()
+	notifier := runtime.NewLocalNotifier()
 	srv := api.NewServer("127.0.0.1:0", func() []string { return []string{"runtime", "api"} }, nil)
 	api.MountSessionRoutes(srv.Mux(), api.SessionRoutesOptions{
-		Store:       store,
-		Broadcaster: bc,
+		Store:    store,
+		Notifier: notifier,
 	})
 	ts := httptest.NewServer(srv.Mux())
 	defer ts.Close()
