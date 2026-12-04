@@ -20,14 +20,14 @@ func TestSessionServiceStreamAndWorkerEndToEnd(t *testing.T) {
 	defer cancel()
 
 	store := memory.New()
-	bc := runtime.NewBroadcaster()
+	notifier := runtime.NewLocalNotifier()
 	workerSvc := runtime.NewWorkerService(store, runtime.WorkerServiceOptions{
-		Broadcaster:  bc,
+		Notifier:     notifier,
 		LeaseTTL:     10 * time.Second,
 		PollInterval: 20 * time.Millisecond,
 	})
 	sessionSvc := runtime.NewSessionService(store, runtime.SessionServiceOptions{
-		Broadcaster:   bc,
+		Notifier:      notifier,
 		OnTaskCreated: workerSvc.NotifyNewTask,
 	})
 
@@ -127,14 +127,14 @@ func TestCancelSessionAndCancelTaskConnectRPC(t *testing.T) {
 	defer cancel()
 
 	store := memory.New()
-	bc := runtime.NewBroadcaster()
+	notifier := runtime.NewLocalNotifier()
 	workerSvc := runtime.NewWorkerService(store, runtime.WorkerServiceOptions{
-		Broadcaster:  bc,
+		Notifier:     notifier,
 		LeaseTTL:     10 * time.Second,
 		PollInterval: 20 * time.Millisecond,
 	})
 	sessionSvc := runtime.NewSessionService(store, runtime.SessionServiceOptions{
-		Broadcaster:   bc,
+		Notifier:      notifier,
 		OnTaskCreated: workerSvc.NotifyNewTask,
 	})
 
