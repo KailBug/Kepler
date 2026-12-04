@@ -12,33 +12,33 @@ import (
 	"go.opentelemetry.io/otel/codes"
 )
 
-// SessionServiceOptions wires notifications between SessionService, Broadcaster, and WorkerService.
+// SessionServiceOptions wires notifications between SessionService, Notifier, and WorkerService.
 type SessionServiceOptions struct {
-	Broadcaster   *Broadcaster
+	Notifier      Notifier
 	OnTaskCreated func()
 }
 
 // SessionService implements keplerv1connect.SessionServiceHandler.
 type SessionService struct {
 	store         Store
-	broadcaster   *Broadcaster
+	notifier      Notifier
 	onTaskCreated func()
 }
 
 func NewSessionService(store Store, opts SessionServiceOptions) *SessionService {
-	bc := opts.Broadcaster
-	if bc == nil {
-		bc = NewBroadcaster()
+	n := opts.Notifier
+	if n == nil {
+		n = NewLocalNotifier()
 	}
 	return &SessionService{
 		store:         store,
-		broadcaster:   bc,
+		notifier:      n,
 		onTaskCreated: opts.OnTaskCreated,
 	}
 }
 
-// Broadcaster returns the shared broadcaster for REST/SSE handlers.
-func (s *SessionService) Broadcaster() *Broadcaster { return s.broadcaster }
+// Notifier returns the shared session notifier for REST/SSE handlers.
+func (s *SessionService) Notifier() Notifier { return s.notifier }
 
 func (s *SessionService) notifyTask() {
 	if s.onTaskCreated != nil {
@@ -106,7 +106,7 @@ func (s *SessionService) SendMessage(ctx context.Context, req *keplerv1.SendMess
 		return nil, mapStoreError(err)
 	}
 	span.SetAttributes(attribute.String("kepler.turn_id", turnID))
-	s.broadcaster.Notify(req.GetSessionId())
+	s.notifier.Notify(req.GetSessionId())
 	s.notifyTask()
 	return &keplerv1.SendMessageResponse{TurnId: turnID}, nil
 }
@@ -128,7 +128,7 @@ func (s *SessionService) ResolveApproval(ctx context.Context, req *keplerv1.Reso
 		span.SetStatus(codes.Error, err.Error())
 		return nil, mapStoreError(err)
 	}
-	s.broadcaster.Notify(req.GetSessionId())
+	s.notifier.Notify(req.GetSessionId())
 	s.notifyTask()
 	return &keplerv1.ResolveApprovalResponse{}, nil
 }
@@ -140,7 +140,7 @@ func (s *SessionService) ResumeSession(ctx context.Context, req *keplerv1.Resume
 	if _, err := s.store.ResumeSession(ctx, req.GetSessionId()); err != nil {
 		return nil, mapStoreError(err)
 	}
-	s.broadcaster.Notify(req.GetSessionId())
+	s.notifier.Notify(req.GetSessionId())
 	s.notifyTask()
 	return &keplerv1.ResumeSessionResponse{}, nil
 }
@@ -152,7 +152,7 @@ func (s *SessionService) CancelSession(ctx context.Context, req *keplerv1.Cancel
 	if err := s.store.CancelSession(ctx, req.GetSessionId()); err != nil {
 		return nil, mapStoreError(err)
 	}
-	s.broadcaster.Notify(req.GetSessionId())
+	s.notifier.Notify(req.GetSessionId())
 	return &keplerv1.CancelSessionResponse{}, nil
 }
 
@@ -164,7 +164,7 @@ func (s *SessionService) CancelTask(ctx context.Context, req *keplerv1.CancelTas
 		return nil, mapStoreError(err)
 	}
 	if task, err := s.store.GetTask(ctx, req.GetTaskId()); err == nil && task.SessionID != "" {
-		s.broadcaster.Notify(task.SessionID)
+		s.notifier.Notify(task.SessionID)
 	}
 	return &keplerv1.CancelTaskResponse{}, nil
 }
@@ -179,7 +179,7 @@ func (s *SessionService) StreamEvents(ctx context.Context, req *keplerv1.StreamE
 	}
 
 	// Subscribe BEFORE initial query so no event committed in between is missed.
-	notifyCh, unsub := s.broadcaster.Subscribe(sessionID)
+	notifyCh, unsub := s.notifier.Subscribe(sessionID)
 	defer unsub()
 
 	lastSeq := req.GetSinceSeq()
