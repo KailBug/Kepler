@@ -16,10 +16,10 @@ import (
 	"go.opentelemetry.io/otel/codes"
 )
 
-// SessionRoutesOptions wires user-facing REST + SSE routes to the Runtime Store & Broadcaster.
+// SessionRoutesOptions wires user-facing REST + SSE routes to the Runtime Store & Notifier.
 type SessionRoutesOptions struct {
 	Store            runtime.Store
-	Broadcaster      *runtime.Broadcaster
+	Notifier         runtime.Notifier
 	OnTaskCreated    func()
 	Heartbeat        time.Duration
 	WorkerStaleAfter time.Duration
@@ -37,9 +37,9 @@ type SessionRoutesOptions struct {
 //   - POST /api/sessions/{id}/cancel
 //   - POST /api/tasks/{id}/cancel
 func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
-	bc := opts.Broadcaster
-	if bc == nil {
-		bc = runtime.NewBroadcaster()
+	notifier := opts.Notifier
+	if notifier == nil {
+		notifier = runtime.NewLocalNotifier()
 	}
 	heartbeat := opts.Heartbeat
 	if heartbeat <= 0 {
@@ -169,7 +169,7 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 			return
 		}
 		span.SetAttributes(attribute.String("kepler.turn_id", turnID))
-		bc.Notify(id)
+		notifier.Notify(id)
 		notifyTask()
 		resp := map[string]string{"turnId": turnID}
 		if tid := telemetry.TraceIDFromTraceparent(task.Traceparent); tid != "" {
@@ -208,7 +208,7 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 			writeStoreError(w, err)
 			return
 		}
-		bc.Notify(id)
+		notifier.Notify(id)
 		notifyTask()
 		writeJSON(w, http.StatusAccepted, map[string]any{})
 	})
@@ -219,7 +219,7 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 			writeStoreError(w, err)
 			return
 		}
-		bc.Notify(id)
+		notifier.Notify(id)
 		notifyTask()
 		writeJSON(w, http.StatusAccepted, map[string]any{})
 	})
@@ -230,7 +230,7 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 			writeStoreError(w, err)
 			return
 		}
-		bc.Notify(id)
+		notifier.Notify(id)
 		writeJSON(w, http.StatusAccepted, map[string]any{})
 	})
 
@@ -241,7 +241,7 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 			return
 		}
 		if task, err := opts.Store.GetTask(r.Context(), id); err == nil && task.SessionID != "" {
-			bc.Notify(task.SessionID)
+			notifier.Notify(task.SessionID)
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{})
 	})
@@ -263,7 +263,7 @@ func MountSessionRoutes(mux *http.ServeMux, opts SessionRoutesOptions) {
 		}
 
 		// Subscribe BEFORE initial query so no event is missed between replay and live stream.
-		notifyCh, unsub := bc.Subscribe(id)
+		notifyCh, unsub := notifier.Subscribe(id)
 		defer unsub()
 
 		sess, _, err := opts.Store.GetSession(r.Context(), id)
