@@ -25,7 +25,7 @@ type WorkerServiceOptions struct {
 	LeaseTTL         time.Duration
 	HeartbeatMs      int64
 	PollInterval     time.Duration
-	Broadcaster      *Broadcaster
+	Notifier         Notifier
 	OnEventsAppended func(sessionID string, lastSeq int64)
 }
 
@@ -35,7 +35,7 @@ type WorkerService struct {
 	leaseTTL         time.Duration
 	heartbeatMs      int64
 	pollInterval     time.Duration
-	broadcaster      *Broadcaster
+	notifier         Notifier
 	onEventsAppended func(sessionID string, lastSeq int64)
 	taskNotify       chan struct{}
 	taskSessions     sync.Map // taskID -> sessionID for status broadcast on task finish
@@ -54,9 +54,9 @@ func NewWorkerService(store Store, opts WorkerServiceOptions) *WorkerService {
 	if pollInterval <= 0 {
 		pollInterval = defaultPollInterval
 	}
-	if opts.Broadcaster != nil {
+	if opts.Notifier != nil {
 		if hook, ok := store.(interface{ SetOnSessionUpdated(func(string)) }); ok {
-			hook.SetOnSessionUpdated(opts.Broadcaster.Notify)
+			hook.SetOnSessionUpdated(opts.Notifier.Notify)
 		}
 	}
 	return &WorkerService{
@@ -64,15 +64,15 @@ func NewWorkerService(store Store, opts WorkerServiceOptions) *WorkerService {
 		leaseTTL:         leaseTTL,
 		heartbeatMs:      heartbeatMs,
 		pollInterval:     pollInterval,
-		broadcaster:      opts.Broadcaster,
+		notifier:         opts.Notifier,
 		onEventsAppended: opts.OnEventsAppended,
 		taskNotify:       make(chan struct{}, 1),
 	}
 }
 
 func (w *WorkerService) notifySession(sessionID string) {
-	if w.broadcaster != nil && sessionID != "" {
-		w.broadcaster.Notify(sessionID)
+	if w.notifier != nil && sessionID != "" {
+		w.notifier.Notify(sessionID)
 	}
 }
 
