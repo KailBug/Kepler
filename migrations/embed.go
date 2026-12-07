@@ -22,7 +22,12 @@ var TraceSQL string
 //go:embed 004_task_retry.sql
 var TaskRetrySQL string
 
+// WorkspaceSQL creates the sandbox workspaces lifecycle table and partial unique index.
+//
+//go:embed 005_workspace.sql
+var WorkspaceSQL string
+
 // All returns all embedded SQL migrations in execution order.
 func All() []string {
-	return []string{InitSQL, GatewaySQL, TraceSQL, TaskRetrySQL}
+	return []string{InitSQL, GatewaySQL, TraceSQL, TaskRetrySQL, WorkspaceSQL}
 }
