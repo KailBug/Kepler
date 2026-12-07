@@ -63,6 +63,36 @@ type Options struct {
 	// DefaultRuntime and DefaultImage align zero-value Spec normalization with the underlying provider.
 	DefaultRuntime string
 	DefaultImage   string
+	// InstanceID identifies this keplerd node/process for orphan container ownership (kepler.instance).
+	InstanceID string
+	// MaxIdleAge rotates idle containers older than this TTL so pre-warmed containers stay fresh
+	// (0 defaults to 10m; negative disables TTL rotation).
+	MaxIdleAge time.Duration
+	// MaxContainerAge caps how long any pool container across instances may live before being reaped
+	// (0 defaults to 30m; negative disables cross-instance max-age reaping).
+	MaxContainerAge time.Duration
+	// OrphanGracePeriod protects newly created containers of this instance during Acquire before tracking
+	// (0 defaults to 15s; negative disables grace period on periodic ticks).
+	OrphanGracePeriod time.Duration
+	// HealthCheckInterval controls how often idle containers are rotated and health-checked
+	// (0 defaults to 30s; negative disables periodic idle maintenance).
+	HealthCheckInterval time.Duration
+	// HealthCheckTimeout bounds each individual health probe (default 5s).
+	HealthCheckTimeout time.Duration
+	// HealthCheckOnAcquire runs a synchronous health check before returning an idle container from Acquire.
+	// Defaults to false so Acquire pool hits remain sub-millisecond while background HealthCheckInterval probes idle containers.
+	HealthCheckOnAcquire bool
+	// ReapInterval controls how often the external orphan container Reaper runs
+	// (0 defaults to 30s; negative disables periodic orphan reaping).
+	ReapInterval time.Duration
+	// DisableStartupReap skips the one-time startup orphan sweep in New when true.
+	DisableStartupReap bool
+	// ReapAllInstancesOnStart sweeps kepler.pool=1 containers regardless of kepler.instance on startup.
+	ReapAllInstancesOnStart bool
+	// Lister overrides ContainerLister discovery (defaults to inner if it implements sandbox.ContainerLister).
+	Lister sandbox.ContainerLister
+	// HealthChecker overrides idle container health checks (defaults to inner if it implements sandbox.HealthChecker).
+	HealthChecker sandbox.HealthChecker
 	// Logger receives lifecycle and error logs (default slog.Default()).
 	Logger *slog.Logger
 	// Now overrides time.Now for deterministic tests.
@@ -94,6 +124,9 @@ type Stats struct {
 	WarmSuccesses   int64         `json:"warmSuccesses"`
 	WarmErrors      int64         `json:"warmErrors"`
 	Destroyed       int64         `json:"destroyed"`
+	Rotated         int64         `json:"rotated"`
+	Unhealthy       int64         `json:"unhealthy"`
+	Reaped          int64         `json:"reaped"`
 	LastWarmLatency time.Duration `json:"lastWarmLatencyNs"`
 	Buckets         []BucketStats `json:"buckets"`
 }
@@ -122,18 +155,30 @@ type specBucket struct {
 // to cold-start Acquire when empty; Release always destroys the instance (use-once-burn)
 // and triggers asynchronous replenishment.
 type Provider struct {
-	inner            sandbox.Provider
-	minIdle          int
-	maxTotal         int
-	warmWorkers      int
-	syncRelease      bool
-	acquireTimeout   time.Duration
-	releaseTimeout   time.Duration
-	replenishBackoff time.Duration
-	defaultRuntime   string
-	defaultImage     string
-	logger           *slog.Logger
-	now              func() time.Time
+	inner                sandbox.Provider
+	minIdle              int
+	maxTotal             int
+	warmWorkers          int
+	syncRelease          bool
+	acquireTimeout       time.Duration
+	releaseTimeout       time.Duration
+	replenishBackoff     time.Duration
+	defaultRuntime       string
+	defaultImage         string
+	instanceID           string
+	maxIdleAge           time.Duration
+	maxContainerAge      time.Duration
+	orphanGracePeriod    time.Duration
+	healthCheckInterval  time.Duration
+	healthCheckTimeout   time.Duration
+	healthCheckOnAcquire bool
+	reapInterval         time.Duration
+	reapAllOnStart       bool
+	lister               sandbox.ContainerLister
+	healthChecker        sandbox.HealthChecker
+	logger               *slog.Logger
+	now                  func() time.Time
+	startedAt            time.Time
 
 	runCtx    context.Context
 	runCancel context.CancelFunc
@@ -144,6 +189,7 @@ type Provider struct {
 	bucketOrder     []string
 	replenishCursor int
 	inUseMap        map[string]leasedEntry
+	releasingIDs    map[string]struct{}
 	stateCh         chan struct{} // closed and replaced whenever capacity/idle/closed state changes
 
 	idleCount       int
@@ -156,6 +202,9 @@ type Provider struct {
 	warmSuccesses   int64
 	warmErrors      int64
 	destroyed       int64
+	rotated         int64
+	unhealthy       int64
+	reaped          int64
 	lastWarmLatency time.Duration
 
 	closed bool
@@ -209,26 +258,95 @@ func New(inner sandbox.Provider, opts Options) (*Provider, error) {
 		nowFn = time.Now
 	}
 
+	maxIdleAge := opts.MaxIdleAge
+	if maxIdleAge == 0 {
+		maxIdleAge = defaultMaxIdleAge
+	} else if maxIdleAge < 0 {
+		maxIdleAge = 0
+	}
+	maxContainerAge := opts.MaxContainerAge
+	if maxContainerAge == 0 {
+		maxContainerAge = defaultMaxContainerAge
+	} else if maxContainerAge < 0 {
+		maxContainerAge = 0
+	}
+	orphanGrace := opts.OrphanGracePeriod
+	if orphanGrace == 0 {
+		orphanGrace = defaultOrphanGracePeriod
+	} else if orphanGrace < 0 {
+		orphanGrace = 0
+	}
+	hcInterval := opts.HealthCheckInterval
+	if hcInterval == 0 {
+		hcInterval = defaultHealthCheckInterval
+	} else if hcInterval < 0 {
+		hcInterval = 0
+	}
+	hcTimeout := opts.HealthCheckTimeout
+	if hcTimeout <= 0 {
+		hcTimeout = defaultHealthCheckTimeout
+	}
+	reapInterval := opts.ReapInterval
+	if reapInterval == 0 {
+		reapInterval = defaultReapInterval
+	} else if reapInterval < 0 {
+		reapInterval = 0
+	}
+
+	lister := opts.Lister
+	if lister == nil {
+		if l, ok := inner.(sandbox.ContainerLister); ok {
+			lister = l
+		}
+	}
+	healthChecker := opts.HealthChecker
+	if healthChecker == nil {
+		if hc, ok := inner.(sandbox.HealthChecker); ok {
+			healthChecker = hc
+		}
+	}
+
 	runCtx, runCancel := context.WithCancel(context.Background())
 	p := &Provider{
-		inner:            inner,
-		minIdle:          minIdle,
-		maxTotal:         maxTotal,
-		warmWorkers:      warmWorkers,
-		syncRelease:      opts.SyncRelease,
-		acquireTimeout:   acquireTimeout,
-		releaseTimeout:   releaseTimeout,
-		replenishBackoff: backoff,
-		defaultRuntime:   opts.DefaultRuntime,
-		defaultImage:     opts.DefaultImage,
-		logger:           logger,
-		now:              nowFn,
-		runCtx:           runCtx,
-		runCancel:        runCancel,
-		replCh:           make(chan struct{}, 1),
-		buckets:          make(map[string]*specBucket),
-		inUseMap:         make(map[string]leasedEntry),
-		stateCh:          make(chan struct{}),
+		inner:                inner,
+		minIdle:              minIdle,
+		maxTotal:             maxTotal,
+		warmWorkers:          warmWorkers,
+		syncRelease:          opts.SyncRelease,
+		acquireTimeout:       acquireTimeout,
+		releaseTimeout:       releaseTimeout,
+		replenishBackoff:     backoff,
+		defaultRuntime:       opts.DefaultRuntime,
+		defaultImage:         opts.DefaultImage,
+		instanceID:           opts.InstanceID,
+		maxIdleAge:           maxIdleAge,
+		maxContainerAge:      maxContainerAge,
+		orphanGracePeriod:    orphanGrace,
+		healthCheckInterval:  hcInterval,
+		healthCheckTimeout:   hcTimeout,
+		healthCheckOnAcquire: opts.HealthCheckOnAcquire,
+		reapInterval:         reapInterval,
+		reapAllOnStart:       opts.ReapAllInstancesOnStart,
+		lister:               lister,
+		healthChecker:        healthChecker,
+		logger:               logger,
+		now:                  nowFn,
+		startedAt:            nowFn(),
+		runCtx:               runCtx,
+		runCancel:            runCancel,
+		replCh:               make(chan struct{}, 1),
+		buckets:              make(map[string]*specBucket),
+		inUseMap:             make(map[string]leasedEntry),
+		releasingIDs:         make(map[string]struct{}),
+		stateCh:              make(chan struct{}),
+	}
+
+	if p.lister != nil && !opts.DisableStartupReap {
+		reapCtx, cancel := context.WithTimeout(context.Background(), defaultStartupReapTimeout)
+		if _, err := p.reapOrphans(reapCtx, true); err != nil {
+			p.logger.Warn("startup sandbox orphan reap failed", "instance", p.instanceID, "error", err)
+		}
+		cancel()
 	}
 
 	for _, spec := range opts.PrewarmSpecs {
@@ -239,6 +357,10 @@ func New(inner sandbox.Provider, opts Options) (*Provider, error) {
 
 	p.wg.Add(1)
 	go p.replenishLoop()
+	if p.healthCheckInterval > 0 || (p.reapInterval > 0 && p.lister != nil) {
+		p.wg.Add(1)
+		go p.maintenanceLoop()
+	}
 	if len(p.buckets) > 0 && p.minIdle > 0 {
 		p.triggerReplenish()
 	}
@@ -331,6 +453,62 @@ func (p *Provider) Acquire(ctx context.Context, spec sandbox.Spec) (sandbox.Leas
 			b.idle[len(b.idle)-1] = idleInstance{}
 			b.idle = b.idle[:len(b.idle)-1]
 			p.idleCount--
+
+			// Enforce MaxIdleAge before handing out a cached container.
+			if p.maxIdleAge > 0 && p.now().Sub(inst.createdAt) >= p.maxIdleAge {
+				p.releasingCount++
+				p.releasingIDs[inst.lease.ID] = struct{}{}
+				p.rotated++
+				p.mu.Unlock()
+
+				p.destroyTrackedRelease(ctx, inst.lease, "acquire_max_age")
+				p.triggerReplenish()
+				continue
+			}
+
+			// Optional synchronous health check on Acquire when explicitly enabled.
+			if p.healthCheckOnAcquire && p.healthChecker != nil {
+				p.releasingCount++
+				p.releasingIDs[inst.lease.ID] = struct{}{}
+				p.mu.Unlock()
+
+				hcCtx, hcCancel := context.WithTimeout(ctx, p.healthCheckTimeout)
+				hcErr := p.healthChecker.CheckHealth(hcCtx, inst.lease)
+				hcCancel()
+				if hcErr != nil {
+					p.mu.Lock()
+					p.unhealthy++
+					p.mu.Unlock()
+					p.logger.Warn("discarding unhealthy idle sandbox container on acquire",
+						"lease_id", inst.lease.ID,
+						"error", hcErr,
+					)
+					p.destroyTrackedRelease(ctx, inst.lease, "acquire_unhealthy")
+					p.triggerReplenish()
+					continue
+				}
+
+				p.mu.Lock()
+				delete(p.releasingIDs, inst.lease.ID)
+				p.releasingCount--
+				if p.closed {
+					p.releasingCount++
+					p.releasingIDs[inst.lease.ID] = struct{}{}
+					p.mu.Unlock()
+					p.destroyTrackedRelease(context.Background(), inst.lease, "pool_closed")
+					return sandbox.Lease{}, ErrPoolClosed
+				}
+				b = p.ensureBucketLocked(key, norm)
+				b.inUse++
+				p.inUseCount++
+				p.inUseMap[inst.lease.ID] = leasedEntry{specKey: key, lease: inst.lease}
+				p.hits++
+				p.mu.Unlock()
+
+				p.triggerReplenish()
+				return inst.lease, nil
+			}
+
 			b.inUse++
 			p.inUseCount++
 			p.inUseMap[inst.lease.ID] = leasedEntry{specKey: key, lease: inst.lease}
@@ -351,19 +529,10 @@ func (p *Provider) Acquire(ctx context.Context, spec sandbox.Spec) (sandbox.Leas
 		// 3. Capacity is full: try evicting one idle instance from a different bucket to make room.
 		if evicted, ok := p.popOtherIdleLocked(key); ok {
 			p.releasingCount++
+			p.releasingIDs[evicted.lease.ID] = struct{}{}
 			p.mu.Unlock()
 
-			relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.releaseTimeout)
-			if err := p.inner.Release(relCtx, evicted.lease); err != nil {
-				p.logger.Warn("pool eviction release failed", "lease_id", evicted.lease.ID, "error", err)
-			}
-			cancel()
-
-			p.mu.Lock()
-			p.releasingCount--
-			p.destroyed++
-			p.broadcastStateChangedLocked()
-			p.mu.Unlock()
+			p.destroyTrackedRelease(ctx, evicted.lease, "cross_bucket_eviction")
 			continue
 		}
 
@@ -443,6 +612,7 @@ func (p *Provider) Release(ctx context.Context, lease sandbox.Lease) error {
 	// Synchronous teardown when configured or when pool is already closing (so wg.Add never races Close).
 	if p.syncRelease || p.closed {
 		p.releasingCount++
+		p.releasingIDs[lease.ID] = struct{}{}
 		p.mu.Unlock()
 
 		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.releaseTimeout)
@@ -450,6 +620,7 @@ func (p *Provider) Release(ctx context.Context, lease sandbox.Lease) error {
 		cancel()
 
 		p.mu.Lock()
+		delete(p.releasingIDs, lease.ID)
 		p.releasingCount--
 		p.destroyed++
 		p.broadcastStateChangedLocked()
@@ -460,6 +631,7 @@ func (p *Provider) Release(ctx context.Context, lease sandbox.Lease) error {
 
 	// Default: asynchronous use-once-burn destruction so callers return immediately.
 	p.releasingCount++
+	p.releasingIDs[lease.ID] = struct{}{}
 	p.wg.Add(1)
 	p.mu.Unlock()
 
@@ -476,6 +648,7 @@ func (p *Provider) Release(ctx context.Context, lease sandbox.Lease) error {
 		}
 
 		p.mu.Lock()
+		delete(p.releasingIDs, lease.ID)
 		p.releasingCount--
 		p.destroyed++
 		p.broadcastStateChangedLocked()
@@ -585,6 +758,9 @@ func (p *Provider) Stats() Stats {
 		WarmSuccesses:   p.warmSuccesses,
 		WarmErrors:      p.warmErrors,
 		Destroyed:       p.destroyed,
+		Rotated:         p.rotated,
+		Unhealthy:       p.unhealthy,
+		Reaped:          p.reaped,
 		LastWarmLatency: p.lastWarmLatency,
 		Buckets:         buckets,
 	}
