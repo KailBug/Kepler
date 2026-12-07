@@ -127,6 +127,83 @@ func TestProviderExecTimeout(t *testing.T) {
 	}
 }
 
+func TestProviderPoolLabelsListContainersAndCheckHealth(t *testing.T) {
+	fixedNow := time.UnixMilli(1700000123456)
+	psLine := `{"ID":"abcdef1234567890","Names":"kepler-sb-abcdef","State":"running","CreatedAt":"2026-12-06 17:41:13 +0800 CST","Labels":"kepler.created_at_ms=1700000123456,kepler.instance=node-a,kepler.managed=true,kepler.pool=1"}` + "\n"
+	healthOutput := "true:false:false\n"
+	healthCode := 0
+
+	fake := &fakeRunner{
+		handler: func(_ context.Context, args []string, _ io.Reader, stdout, _ io.Writer) (int, error) {
+			switch args[0] {
+			case "run":
+				_, _ = io.WriteString(stdout, "abcdef1234567890\n")
+				return 0, nil
+			case "ps":
+				_, _ = io.WriteString(stdout, psLine)
+				return 0, nil
+			case "inspect":
+				_, _ = io.WriteString(stdout, healthOutput)
+				return healthCode, nil
+			default:
+				return 0, nil
+			}
+		},
+	}
+
+	p := New(Options{
+		DefaultRuntime: "runc",
+		Labels:         sandbox.PoolLabels("node-a"),
+		Now:            func() time.Time { return fixedNow },
+		Runner:         fake,
+	})
+
+	lease, err := p.Acquire(context.Background(), sandbox.DefaultSpec("runc"))
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	runArgs := fake.calls[0].args
+	for _, want := range []string{
+		"kepler.managed=true",
+		"kepler.pool=1",
+		"kepler.instance=node-a",
+		"kepler.created_at_ms=1700000123456",
+	} {
+		if !slices.Contains(runArgs, want) {
+			t.Fatalf("runArgs missing label %q: %v", want, runArgs)
+		}
+	}
+
+	containers, err := p.ListContainers(context.Background(), map[string]string{
+		sandbox.LabelManaged: "true",
+		sandbox.LabelPool:    "1",
+	})
+	if err != nil {
+		t.Fatalf("ListContainers: %v", err)
+	}
+	if len(containers) != 1 || containers[0].ID != "abcdef1234567890" || containers[0].State != "running" {
+		t.Fatalf("unexpected containers: %+v", containers)
+	}
+	if containers[0].Labels[sandbox.LabelInstance] != "node-a" || !containers[0].CreatedAt.Equal(fixedNow) {
+		t.Fatalf("unexpected parsed metadata: %+v", containers[0])
+	}
+
+	if err := p.CheckHealth(context.Background(), lease); err != nil {
+		t.Fatalf("CheckHealth(healthy): %v", err)
+	}
+	for _, bad := range []string{"false:false:false\n", "true:true:false\n", "true:false:true\n"} {
+		healthOutput = bad
+		if err := p.CheckHealth(context.Background(), lease); err == nil {
+			t.Fatalf("CheckHealth(%q) expected error, got nil", strings.TrimSpace(bad))
+		}
+	}
+	healthOutput = ""
+	healthCode = 1
+	if err := p.CheckHealth(context.Background(), lease); err == nil {
+		t.Fatal("CheckHealth(exit 1) expected error, got nil")
+	}
+}
+
 // TestDockerSandboxIntegration verifies real container isolation (runc and gVisor runsc).
 // Enable via: KEPLER_TEST_DOCKER_CMD="wsl -e docker" (or "docker" inside Linux/WSL2)
 // and optional KEPLER_TEST_SANDBOX_RUNTIME="runsc" (default tests both runc and runsc if available).
