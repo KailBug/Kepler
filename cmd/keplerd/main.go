@@ -171,14 +171,20 @@ func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api
 	}
 	rt := &runtimeModule{cfg: cfg, srv: srv, logger: logger}
 	gw := gateway.NewModule(gateway.ModuleOptions{
-		Mux:            srv.Mux(),
-		Logger:         logger,
-		PoolProvider:   rt.Pool,
-		PolicyFile:     cfg.PolicyFile,
-		DockerCmd:      cfg.DockerCmd,
-		SandboxRuntime: cfg.SandboxRuntime,
-		SandboxImage:   cfg.SandboxImage,
-		ProxyTargets:   cfg.ProxyTargets,
+		Mux:                     srv.Mux(),
+		Logger:                  logger,
+		InstanceID:              cfg.InstanceID,
+		PoolProvider:            rt.Pool,
+		PolicyFile:              cfg.PolicyFile,
+		DockerCmd:               cfg.DockerCmd,
+		SandboxRuntime:          cfg.SandboxRuntime,
+		SandboxImage:            cfg.SandboxImage,
+		SandboxPoolEnabled:      cfg.SandboxPoolEnabled,
+		SandboxPoolMinIdle:      cfg.SandboxPoolMinIdle,
+		SandboxPoolMaxTotal:     cfg.SandboxPoolMaxTotal,
+		SandboxPoolMaxIdleAge:   cfg.SandboxPoolMaxIdleAge,
+		SandboxPoolReapInterval: cfg.SandboxPoolReapInterval,
+		ProxyTargets:            cfg.ProxyTargets,
 	})
 
 	for _, mod := range []module.Module{tel, rt, gw, srv} {
