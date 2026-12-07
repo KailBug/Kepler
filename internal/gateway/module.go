@@ -13,6 +13,7 @@ import (
 	"github.com/KailBug/Kepler/internal/sandbox"
 	"github.com/KailBug/Kepler/internal/sandbox/docker"
 	"github.com/KailBug/Kepler/internal/sandbox/pool"
+	"github.com/KailBug/Kepler/internal/workspace"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -34,6 +35,8 @@ type ModuleOptions struct {
 	SandboxPoolMaxTotal     int                       // global cap across idle + in-use + warming + releasing
 	SandboxPoolMaxIdleAge   time.Duration             // idle container rotation TTL
 	SandboxPoolReapInterval time.Duration             // periodic orphan reaper interval
+	Workspaces              *workspace.Manager        // optional explicit session Workspace Manager override
+	WorkspaceRootDir        string                    // optional root directory for session workspaces
 	ProxyTargets            string                    // optional JSON array of CredentialBinding
 	IdempotencyTTL          time.Duration             // optional override for in_progress lock TTL
 	ReapInterval            time.Duration             // optional override for hanging lock reaper interval
@@ -45,6 +48,7 @@ type Module struct {
 	logger      *slog.Logger
 	gateway     *Gateway
 	sandboxPool *pool.Provider
+	workspaces  *workspace.Manager
 	stopReaper  func()
 }
 
@@ -67,16 +71,20 @@ func (m *Module) Gateway() *Gateway { return m.gateway }
 // SandboxPool exposes the active Warm Pool decorator when SandboxPoolEnabled is true.
 func (m *Module) SandboxPool() *pool.Provider { return m.sandboxPool }
 
+// Workspaces exposes the session Workspace Manager when configured.
+func (m *Module) Workspaces() *workspace.Manager { return m.workspaces }
+
 func (m *Module) Start(ctx context.Context) error {
+	var pgPool *pgxpool.Pool
+	if m.opts.PoolProvider != nil {
+		pgPool = m.opts.PoolProvider()
+	}
+
 	store := m.opts.Store
 	backend := "custom"
 	if store == nil {
-		var pool *pgxpool.Pool
-		if m.opts.PoolProvider != nil {
-			pool = m.opts.PoolProvider()
-		}
-		if pool != nil {
-			pgStore := NewPostgresStore(pool).WithLeaseTTL(m.opts.IdempotencyTTL)
+		if pgPool != nil {
+			pgStore := NewPostgresStore(pgPool).WithLeaseTTL(m.opts.IdempotencyTTL)
 			if err := pgStore.Migrate(ctx); err != nil {
 				return fmt.Errorf("migrate gateway postgres tables: %w", err)
 			}
@@ -87,6 +95,26 @@ func (m *Module) Start(ctx context.Context) error {
 			backend = "memory"
 		}
 	}
+
+	wsMgr := m.opts.Workspaces
+	if wsMgr == nil && strings.TrimSpace(m.opts.WorkspaceRootDir) != "" {
+		var wsStore workspace.Store
+		if pgPool != nil {
+			pgWS := workspace.NewPostgresStore(pgPool)
+			if err := pgWS.Migrate(ctx); err != nil {
+				return fmt.Errorf("migrate workspace postgres table: %w", err)
+			}
+			wsStore = pgWS
+		} else {
+			wsStore = workspace.NewMemoryStore()
+		}
+		var err error
+		wsMgr, err = workspace.NewManager(wsStore, m.opts.WorkspaceRootDir)
+		if err != nil {
+			return fmt.Errorf("init workspace manager: %w", err)
+		}
+	}
+	m.workspaces = wsMgr
 
 	spec := sandbox.DefaultSpec(m.opts.SandboxRuntime)
 	if m.opts.SandboxImage != "" {
@@ -142,7 +170,11 @@ func (m *Module) Start(ctx context.Context) error {
 		gw.SetPolicy(policy)
 	}
 
-	if err := gw.Register(NewPythonExecTool(sb, spec)); err != nil {
+	if err := gw.Register(NewPythonExecToolWithOptions(PythonExecOptions{
+		Provider:   sb,
+		Spec:       spec,
+		Workspaces: wsMgr,
+	})); err != nil {
 		return fmt.Errorf("register python_exec tool: %w", err)
 	}
 
@@ -183,6 +215,13 @@ func (m *Module) Start(ctx context.Context) error {
 	m.logger.Info("mcp gateway initialized",
 		"store", backend,
 		"sandbox_runtime", spec.Runtime,
+		"sandbox_pool_enabled", m.sandboxPool != nil,
+		"workspace_dir", func() string {
+			if wsMgr != nil {
+				return wsMgr.RootDir()
+			}
+			return ""
+		}(),
 		"tools", toolNames,
 	)
 	return nil
