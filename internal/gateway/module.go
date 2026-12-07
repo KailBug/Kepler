@@ -12,32 +12,40 @@ import (
 	"github.com/KailBug/Kepler/internal/controlplane"
 	"github.com/KailBug/Kepler/internal/sandbox"
 	"github.com/KailBug/Kepler/internal/sandbox/docker"
+	"github.com/KailBug/Kepler/internal/sandbox/pool"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // ModuleOptions configures the pluggable MCP Gateway module for keplerd.
 type ModuleOptions struct {
-	Mux            *http.ServeMux
-	Logger         *slog.Logger
-	PoolProvider   func() *pgxpool.Pool      // optional shared PostgreSQL pool (nil -> memory store)
-	Store          Store                     // optional explicit Store override
-	Sandbox        sandbox.Provider          // optional SandboxProvider override
-	Policy         controlplane.PolicyEngine // optional explicit PolicyEngine override
-	PolicyFile     string                    // optional path to YAML/JSON policy file
-	DockerCmd      string                    // e.g. "docker" or "wsl -e docker"
-	SandboxRuntime string                    // "runc" | "runsc"
-	SandboxImage   string                    // default "python:3.12-alpine"
-	ProxyTargets   string                    // optional JSON array of CredentialBinding
-	IdempotencyTTL time.Duration             // optional override for in_progress lock TTL
-	ReapInterval   time.Duration             // optional override for hanging lock reaper interval
+	Mux                     *http.ServeMux
+	Logger                  *slog.Logger
+	InstanceID              string                    // keplerd node/instance identifier for container labels & orphan reaping
+	PoolProvider            func() *pgxpool.Pool      // optional shared PostgreSQL pool (nil -> memory store)
+	Store                   Store                     // optional explicit Store override
+	Sandbox                 sandbox.Provider          // optional SandboxProvider override
+	Policy                  controlplane.PolicyEngine // optional explicit PolicyEngine override
+	PolicyFile              string                    // optional path to YAML/JSON policy file
+	DockerCmd               string                    // e.g. "docker" or "wsl -e docker"
+	SandboxRuntime          string                    // "runc" | "runsc"
+	SandboxImage            string                    // default "python:3.12-alpine"
+	SandboxPoolEnabled      bool                      // enable Warm Pool decorator + Reaper around docker.Provider
+	SandboxPoolMinIdle      int                       // target pre-warmed idle containers per Spec bucket
+	SandboxPoolMaxTotal     int                       // global cap across idle + in-use + warming + releasing
+	SandboxPoolMaxIdleAge   time.Duration             // idle container rotation TTL
+	SandboxPoolReapInterval time.Duration             // periodic orphan reaper interval
+	ProxyTargets            string                    // optional JSON array of CredentialBinding
+	IdempotencyTTL          time.Duration             // optional override for in_progress lock TTL
+	ReapInterval            time.Duration             // optional override for hanging lock reaper interval
 }
 
 // Module adapts Gateway into a lifecycle-managed keplerd module (implements module.Module).
 type Module struct {
-	opts       ModuleOptions
-	logger     *slog.Logger
-	gateway    *Gateway
-	stopReaper func()
+	opts        ModuleOptions
+	logger      *slog.Logger
+	gateway     *Gateway
+	sandboxPool *pool.Provider
+	stopReaper  func()
 }
 
 func NewModule(opts ModuleOptions) *Module {
@@ -55,6 +63,9 @@ func (m *Module) Name() string { return "gateway" }
 
 // Gateway exposes the initialized Gateway instance after Start.
 func (m *Module) Gateway() *Gateway { return m.gateway }
+
+// SandboxPool exposes the active Warm Pool decorator when SandboxPoolEnabled is true.
+func (m *Module) SandboxPool() *pool.Provider { return m.sandboxPool }
 
 func (m *Module) Start(ctx context.Context) error {
 	store := m.opts.Store
@@ -77,18 +88,45 @@ func (m *Module) Start(ctx context.Context) error {
 		}
 	}
 
-	sb := m.opts.Sandbox
-	if sb == nil {
-		sb = docker.New(docker.Options{
-			CommandPrefix:  docker.ParseCommandPrefix(m.opts.DockerCmd),
-			DefaultRuntime: m.opts.SandboxRuntime,
-			DefaultImage:   m.opts.SandboxImage,
-		})
-	}
-
 	spec := sandbox.DefaultSpec(m.opts.SandboxRuntime)
 	if m.opts.SandboxImage != "" {
 		spec.Image = m.opts.SandboxImage
+	}
+
+	sb := m.opts.Sandbox
+	if sb == nil {
+		var labels map[string]string
+		if m.opts.SandboxPoolEnabled {
+			labels = sandbox.PoolLabels(m.opts.InstanceID)
+		} else if m.opts.InstanceID != "" {
+			labels = map[string]string{sandbox.LabelInstance: m.opts.InstanceID}
+		}
+		dockerProvider := docker.New(docker.Options{
+			CommandPrefix:  docker.ParseCommandPrefix(m.opts.DockerCmd),
+			DefaultRuntime: m.opts.SandboxRuntime,
+			DefaultImage:   m.opts.SandboxImage,
+			Labels:         labels,
+		})
+		if m.opts.SandboxPoolEnabled {
+			warmPool, err := pool.New(dockerProvider, pool.Options{
+				InstanceID:     m.opts.InstanceID,
+				MinIdle:        m.opts.SandboxPoolMinIdle,
+				MaxTotal:       m.opts.SandboxPoolMaxTotal,
+				MaxIdleAge:     m.opts.SandboxPoolMaxIdleAge,
+				ReapInterval:   m.opts.SandboxPoolReapInterval,
+				PrewarmSpecs:   []sandbox.Spec{spec},
+				DefaultRuntime: spec.Runtime,
+				DefaultImage:   spec.Image,
+				Logger:         m.logger,
+			})
+			if err != nil {
+				return fmt.Errorf("init sandbox warm pool: %w", err)
+			}
+			m.sandboxPool = warmPool
+			sb = warmPool
+		} else {
+			sb = dockerProvider
+		}
 	}
 
 	gw := New(store)
@@ -150,10 +188,15 @@ func (m *Module) Start(ctx context.Context) error {
 	return nil
 }
 
-func (m *Module) Stop(_ context.Context) error {
+func (m *Module) Stop(ctx context.Context) error {
 	if m.stopReaper != nil {
 		m.stopReaper()
 		m.stopReaper = nil
+	}
+	if m.sandboxPool != nil {
+		err := m.sandboxPool.Close(ctx)
+		m.sandboxPool = nil
+		return err
 	}
 	return nil
 }
