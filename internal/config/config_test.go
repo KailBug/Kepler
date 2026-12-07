@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestLoadFromEnvNotifierDefaultAndNormalization(t *testing.T) {
 	t.Setenv("KEPLER_NOTIFIER", "")
@@ -23,5 +26,22 @@ func TestLoadFromEnvNotifierDefaultAndNormalization(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("KEPLER_NOTIFIER=%q -> %q, want %q", tc.raw, got, tc.want)
 		}
+	}
+}
+
+func TestLoadFromEnvSandboxPoolAndInstance(t *testing.T) {
+	t.Setenv("KEPLER_INSTANCE_ID", "node-pool-1")
+	t.Setenv("KEPLER_SANDBOX_POOL_ENABLED", "true")
+	t.Setenv("KEPLER_SANDBOX_POOL_MIN_IDLE", "3")
+	t.Setenv("KEPLER_SANDBOX_POOL_MAX_TOTAL", "12")
+	t.Setenv("KEPLER_SANDBOX_POOL_MAX_IDLE_AGE", "5m")
+	t.Setenv("KEPLER_SANDBOX_POOL_REAP_INTERVAL", "15s")
+
+	cfg := LoadFromEnv()
+	if cfg.InstanceID != "node-pool-1" || !cfg.SandboxPoolEnabled || cfg.SandboxPoolMinIdle != 3 || cfg.SandboxPoolMaxTotal != 12 {
+		t.Fatalf("unexpected pool config: %+v", cfg)
+	}
+	if cfg.SandboxPoolMaxIdleAge != 5*time.Minute || cfg.SandboxPoolReapInterval != 15*time.Second {
+		t.Fatalf("unexpected pool durations: maxIdle=%v reap=%v", cfg.SandboxPoolMaxIdleAge, cfg.SandboxPoolReapInterval)
 	}
 }
