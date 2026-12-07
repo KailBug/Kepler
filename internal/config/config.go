@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ type Config struct {
 	SandboxPoolMaxTotal     int
 	SandboxPoolMaxIdleAge   time.Duration
 	SandboxPoolReapInterval time.Duration
+	WorkspaceDir            string
 	DockerCmd               string // e.g. "docker" (Linux/WSL2) or "wsl -e docker" (Windows -> WSL2)
 	ProxyTargets            string // optional JSON array of gateway.CredentialBinding
 	PolicyFile              string // optional path to YAML/JSON tool governance policy
@@ -67,6 +69,7 @@ func LoadFromEnv() Config {
 		SandboxPoolMaxTotal:     envIntOrDefault("KEPLER_SANDBOX_POOL_MAX_TOTAL", defaultPoolMaxTotal),
 		SandboxPoolMaxIdleAge:   envDurationOrDefault("KEPLER_SANDBOX_POOL_MAX_IDLE_AGE", defaultPoolMaxIdleAge),
 		SandboxPoolReapInterval: envDurationOrDefault("KEPLER_SANDBOX_POOL_REAP_INTERVAL", defaultPoolReapInterval),
+		WorkspaceDir:            envOrDefault("KEPLER_WORKSPACE_DIR", filepath.Join(os.TempDir(), "kepler-workspaces")),
 		DockerCmd:               envOrDefault("KEPLER_DOCKER_CMD", "docker"),
 		ProxyTargets:            os.Getenv("KEPLER_PROXY_TARGETS"),
 		PolicyFile:              os.Getenv("KEPLER_POLICY_FILE"),
