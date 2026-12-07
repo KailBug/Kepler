@@ -184,6 +184,7 @@ func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api
 		SandboxPoolMaxTotal:     cfg.SandboxPoolMaxTotal,
 		SandboxPoolMaxIdleAge:   cfg.SandboxPoolMaxIdleAge,
 		SandboxPoolReapInterval: cfg.SandboxPoolReapInterval,
+		WorkspaceRootDir:        cfg.WorkspaceDir,
 		ProxyTargets:            cfg.ProxyTargets,
 	})
 
