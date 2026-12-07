@@ -1,6 +1,8 @@
 package docker
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -201,6 +203,122 @@ func TestProviderPoolLabelsListContainersAndCheckHealth(t *testing.T) {
 	healthCode = 1
 	if err := p.CheckHealth(context.Background(), lease); err == nil {
 		t.Fatal("CheckHealth(exit 1) expected error, got nil")
+	}
+}
+
+func TestSyncWorkspaceEmptyFastPathTarAndSizeLimit(t *testing.T) {
+	var capturedTar []byte
+	fake := &fakeRunner{
+		handler: func(_ context.Context, _ []string, stdin io.Reader, _, _ io.Writer) (int, error) {
+			if stdin != nil {
+				capturedTar, _ = io.ReadAll(stdin)
+			}
+			return 0, nil
+		},
+	}
+
+	p := New(Options{
+		MaxWorkspaceBytes: 64,
+		Runner:            fake,
+	})
+	lease := sandbox.Lease{ID: "cid-ws", Runtime: "runc"}
+
+	// 1. Empty workspace skips docker exec completely (fast path).
+	emptyDir := t.TempDir()
+	if err := p.SyncWorkspace(context.Background(), lease, emptyDir); err != nil {
+		t.Fatalf("SyncWorkspace(empty): %v", err)
+	}
+	if len(fake.calls) != 0 {
+		t.Fatalf("expected 0 docker calls for empty workspace, got %d", len(fake.calls))
+	}
+
+	// 2. Non-empty workspace streams tar with normalized POSIX modes and skips .git.
+	wsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsDir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, ".git", "config"), []byte("ignored"), 0o644); err != nil {
+		t.Fatalf("write .git/config: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsDir, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "sub", "data.txt"), []byte("hello-ws"), 0o644); err != nil {
+		t.Fatalf("write data.txt: %v", err)
+	}
+
+	if err := p.SyncWorkspace(context.Background(), lease, wsDir); err != nil {
+		t.Fatalf("SyncWorkspace(non-empty): %v", err)
+	}
+	if len(fake.calls) != 1 || !slices.Equal(fake.calls[0].args, []string{"exec", "-i", "cid-ws", "tar", "-xf", "-", "-C", "/workspace"}) {
+		t.Fatalf("unexpected sync call: %+v", fake.calls)
+	}
+	tr := tar.NewReader(bytes.NewReader(capturedTar))
+	foundData := false
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read tar: %v", err)
+		}
+		if strings.HasPrefix(hdr.Name, ".git") {
+			t.Fatalf("tar must skip .git entries, found %q", hdr.Name)
+		}
+		if hdr.Name == "sub/data.txt" {
+			foundData = true
+			if hdr.Mode != 0o644 {
+				t.Fatalf("sub/data.txt mode = %o, want 0644", hdr.Mode)
+			}
+			body, _ := io.ReadAll(tr)
+			if string(body) != "hello-ws" {
+				t.Fatalf("sub/data.txt body = %q, want hello-ws", string(body))
+			}
+		}
+	}
+	if !foundData {
+		t.Fatal("expected sub/data.txt in streamed tar archive")
+	}
+
+	// 3. Oversized workspace (> MaxWorkspaceBytes=64) fails before invoking docker exec.
+	bigDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bigDir, "big.bin"), bytes.Repeat([]byte("X"), 128), 0o644); err != nil {
+		t.Fatalf("write big.bin: %v", err)
+	}
+	err := p.SyncWorkspace(context.Background(), lease, bigDir)
+	if err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("expected size limit error, got %v", err)
+	}
+	if len(fake.calls) != 1 {
+		t.Fatalf("oversized workspace should fail before docker exec, calls=%d", len(fake.calls))
+	}
+}
+
+func TestAcquireCancelledCleansUpContainerByName(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	fake := &fakeRunner{
+		handler: func(_ context.Context, args []string, _ io.Reader, _, _ io.Writer) (int, error) {
+			if args[0] == "run" {
+				cancel()
+				return -1, context.Canceled
+			}
+			return 0, nil
+		},
+	}
+
+	p := New(Options{Runner: fake})
+	if _, err := p.Acquire(ctx, sandbox.DefaultSpec("runc")); err == nil {
+		t.Fatal("expected Acquire error on canceled ctx")
+	}
+	if len(fake.calls) != 2 || fake.calls[1].args[0] != "rm" || fake.calls[1].args[1] != "-f" {
+		t.Fatalf("expected best-effort rm -f <name> cleanup after canceled Acquire, got calls=%+v", fake.calls)
+	}
+	// Verify rm -f targeted the exact deterministic --name from docker run.
+	runArgs := fake.calls[0].args
+	nameIdx := slices.Index(runArgs, "--name")
+	if nameIdx < 0 || nameIdx+1 >= len(runArgs) || fake.calls[1].args[2] != runArgs[nameIdx+1] {
+		t.Fatalf("rm -f name %q did not match docker run --name in %v", fake.calls[1].args[2], runArgs)
 	}
 }
 
