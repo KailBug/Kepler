@@ -343,7 +343,7 @@ func New(inner sandbox.Provider, opts Options) (*Provider, error) {
 
 	if p.lister != nil && !opts.DisableStartupReap {
 		reapCtx, cancel := context.WithTimeout(context.Background(), defaultStartupReapTimeout)
-		if _, err := p.reapOrphans(reapCtx, true); err != nil {
+		if _, err := p.reapOrphans(reapCtx, true, false); err != nil {
 			p.logger.Warn("startup sandbox orphan reap failed", "instance", p.instanceID, "error", err)
 		}
 		cancel()
@@ -712,6 +712,14 @@ func (p *Provider) Close(ctx context.Context) error {
 
 	select {
 	case <-done:
+		// Final sweep for any container materialized by the runtime daemon right as an in-flight Acquire was cancelled.
+		if !alreadyClosed && p.lister != nil && p.instanceID != "" {
+			sweepCtx, sweepCancel := context.WithTimeout(context.WithoutCancel(ctx), p.releaseTimeout)
+			if _, err := p.reapOrphans(sweepCtx, false, true); err != nil {
+				p.logger.Warn("pool close orphan sweep failed", "instance", p.instanceID, "error", err)
+			}
+			sweepCancel()
+		}
 		return destroyErr
 	case <-ctx.Done():
 		if destroyErr != nil {
