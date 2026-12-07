@@ -2,12 +2,15 @@ package docker
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,7 +52,12 @@ type Options struct {
 	DefaultImage   string
 	MaxOutputBytes int
 	DefaultTimeout time.Duration
-	Runner         CommandRunner
+	// Labels attaches additional static Docker labels to every container created by Acquire
+	// (e.g. sandbox.PoolLabels(instanceID) -> kepler.pool=1, kepler.instance=...).
+	Labels map[string]string
+	// Now overrides the clock for deterministic label timestamps in tests.
+	Now    func() time.Time
+	Runner CommandRunner
 }
 
 // Provider implements sandbox.Provider on top of Docker Engine with optional gVisor (runsc) runtime.
@@ -59,7 +67,15 @@ type Provider struct {
 	defaultImage   string
 	maxOutputBytes int
 	defaultTimeout time.Duration
+	labels         map[string]string
+	now            func() time.Time
 }
+
+var (
+	_ sandbox.Provider        = (*Provider)(nil)
+	_ sandbox.ContainerLister = (*Provider)(nil)
+	_ sandbox.HealthChecker   = (*Provider)(nil)
+)
 
 func New(opts Options) *Provider {
 	prefix := opts.CommandPrefix
@@ -82,12 +98,22 @@ func New(opts Options) *Provider {
 	if timeout <= 0 {
 		timeout = defaultExecTimeout
 	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	var labels map[string]string
+	if len(opts.Labels) > 0 {
+		labels = maps.Clone(opts.Labels)
+	}
 	return &Provider{
 		runner:         runner,
 		defaultRuntime: opts.DefaultRuntime,
 		defaultImage:   img,
 		maxOutputBytes: maxOut,
 		defaultTimeout: timeout,
+		labels:         labels,
+		now:            nowFn,
 	}
 }
 
@@ -103,7 +129,8 @@ func ParseCommandPrefix(raw string) []string {
 func (p *Provider) Acquire(ctx context.Context, spec sandbox.Spec) (sandbox.Lease, error) {
 	resolved := p.resolveSpec(spec)
 	name := "kepler-sb-" + uuid.NewString()[:12]
-	args := buildRunArgs(name, resolved)
+	createdAt := p.now()
+	args := buildRunArgs(name, resolved, p.labels, createdAt.UnixMilli())
 
 	var stdout, stderr bytes.Buffer
 	code, err := p.runner.Run(ctx, args, nil, &stdout, &stderr)
@@ -121,7 +148,7 @@ func (p *Provider) Acquire(ctx context.Context, spec sandbox.Spec) (sandbox.Leas
 	return sandbox.Lease{
 		ID:        containerID,
 		Runtime:   resolved.Runtime,
-		CreatedAt: time.Now(),
+		CreatedAt: createdAt,
 	}, nil
 }
 
@@ -242,6 +269,129 @@ func (p *Provider) Release(ctx context.Context, lease sandbox.Lease) error {
 	return nil
 }
 
+// ListContainers implements sandbox.ContainerLister by enumerating Docker containers matching labels.
+func (p *Provider) ListContainers(ctx context.Context, labels map[string]string) ([]sandbox.ContainerInfo, error) {
+	args := []string{"ps", "-a", "--no-trunc"}
+	if len(labels) > 0 {
+		keys := make([]string, 0, len(labels))
+		for k := range labels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := labels[k]
+			if v == "" {
+				args = append(args, "--filter", "label="+k)
+			} else {
+				args = append(args, "--filter", "label="+k+"="+v)
+			}
+		}
+	}
+	args = append(args, "--format", "{{json .}}")
+
+	var stdout, stderr bytes.Buffer
+	code, err := p.runner.Run(ctx, args, nil, &stdout, &stderr)
+	if err != nil {
+		return nil, fmt.Errorf("docker ps: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("docker ps exited %d: %s", code, strings.TrimSpace(stderr.String()))
+	}
+
+	var out []sandbox.ContainerInfo
+	scanner := bufio.NewScanner(&stdout)
+	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var row struct {
+			ID        string `json:"ID"`
+			Names     string `json:"Names"`
+			State     string `json:"State"`
+			CreatedAt string `json:"CreatedAt"`
+			Labels    string `json:"Labels"`
+		}
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return nil, fmt.Errorf("parse docker ps json %q: %w", line, err)
+		}
+		parsedLabels := parseDockerLabels(row.Labels)
+		createdAt := parseContainerCreatedAt(parsedLabels, row.CreatedAt)
+		out = append(out, sandbox.ContainerInfo{
+			ID:        strings.TrimSpace(row.ID),
+			Name:      strings.TrimSpace(row.Names),
+			State:     strings.ToLower(strings.TrimSpace(row.State)),
+			Labels:    parsedLabels,
+			CreatedAt: createdAt,
+		})
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// CheckHealth implements sandbox.HealthChecker by verifying via docker inspect that the container
+// is currently running, not paused, and not OOM-killed.
+func (p *Provider) CheckHealth(ctx context.Context, lease sandbox.Lease) error {
+	if lease.ID == "" {
+		return errors.New("sandbox lease ID is required")
+	}
+	var stdout, stderr bytes.Buffer
+	code, err := p.runner.Run(ctx, []string{
+		"inspect", "--format", "{{.State.Running}}:{{.State.Paused}}:{{.State.OOMKilled}}", lease.ID,
+	}, nil, &stdout, &stderr)
+	if err != nil {
+		return fmt.Errorf("docker inspect %s: %w (stderr: %s)", lease.ID, err, strings.TrimSpace(stderr.String()))
+	}
+	if code != 0 {
+		return fmt.Errorf("docker inspect %s exited %d: %s", lease.ID, code, strings.TrimSpace(stderr.String()))
+	}
+	state := strings.TrimSpace(stdout.String())
+	if state != "true:false:false" {
+		return fmt.Errorf("container %s unhealthy (running:paused:oom=%q)", lease.ID, state)
+	}
+	return nil
+}
+
+func parseDockerLabels(raw string) map[string]string {
+	out := make(map[string]string)
+	if strings.TrimSpace(raw) == "" {
+		return out
+	}
+	for _, part := range strings.Split(raw, ",") {
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		if k != "" {
+			out[k] = strings.TrimSpace(v)
+		}
+	}
+	return out
+}
+
+func parseContainerCreatedAt(labels map[string]string, rawCreatedAt string) time.Time {
+	if rawMs := strings.TrimSpace(labels[sandbox.LabelCreatedAtMs]); rawMs != "" {
+		if ms, err := strconv.ParseInt(rawMs, 10, 64); err == nil && ms > 0 {
+			return time.UnixMilli(ms)
+		}
+	}
+	trimmed := strings.TrimSpace(rawCreatedAt)
+	for _, layout := range []string{
+		"2006-01-02 15:04:05 -0700 MST",
+		time.RFC3339Nano,
+		time.RFC3339,
+	} {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
 func (p *Provider) resolveSpec(spec sandbox.Spec) sandbox.Spec {
 	if spec.Image == "" {
 		spec.Image = p.defaultImage
@@ -267,13 +417,32 @@ func (p *Provider) resolveSpec(spec sandbox.Spec) sandbox.Spec {
 	return spec
 }
 
-func buildRunArgs(name string, spec sandbox.Spec) []string {
+func buildRunArgs(name string, spec sandbox.Spec, extraLabels map[string]string, createdAtMs int64) []string {
+	mergedLabels := map[string]string{
+		sandbox.LabelManaged: "true",
+	}
+	for k, v := range extraLabels {
+		if k != "" {
+			mergedLabels[k] = v
+		}
+	}
+	if createdAtMs > 0 {
+		mergedLabels[sandbox.LabelCreatedAtMs] = strconv.FormatInt(createdAtMs, 10)
+	}
+	labelKeys := make([]string, 0, len(mergedLabels))
+	for k := range mergedLabels {
+		labelKeys = append(labelKeys, k)
+	}
+	sort.Strings(labelKeys)
+
 	args := []string{
 		"run", "-d",
 		"--name", name,
-		"--label", "kepler.managed=true",
-		"--network=" + spec.NetworkMode,
 	}
+	for _, k := range labelKeys {
+		args = append(args, "--label", k+"="+mergedLabels[k])
+	}
+	args = append(args, "--network="+spec.NetworkMode)
 	if spec.Runtime != "" {
 		args = append(args, "--runtime="+spec.Runtime)
 	}
