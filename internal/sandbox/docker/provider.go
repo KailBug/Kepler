@@ -33,8 +33,9 @@ const (
 	defaultCPUMilli       = int64(500)
 	defaultPIDsLimit      = int64(64)
 	defaultTmpfsMB        = int64(64)
-	defaultMaxOutputBytes = 64 * 1024
-	defaultExecTimeout    = 30 * time.Second
+	defaultMaxOutputBytes    = 64 * 1024
+	defaultMaxWorkspaceBytes = 32 * 1024 * 1024
+	defaultExecTimeout       = 30 * time.Second
 	defaultReleaseTimeout = 10 * time.Second
 	workspaceDir          = "/workspace"
 )
@@ -50,8 +51,9 @@ type Options struct {
 	CommandPrefix  []string
 	DefaultRuntime string // "runc" | "runsc"
 	DefaultImage   string
-	MaxOutputBytes int
-	DefaultTimeout time.Duration
+	MaxOutputBytes    int
+	MaxWorkspaceBytes int64
+	DefaultTimeout    time.Duration
 	// Labels attaches additional static Docker labels to every container created by Acquire
 	// (e.g. sandbox.PoolLabels(instanceID) -> kepler.pool=1, kepler.instance=...).
 	Labels map[string]string
@@ -65,8 +67,9 @@ type Provider struct {
 	runner         CommandRunner
 	defaultRuntime string
 	defaultImage   string
-	maxOutputBytes int
-	defaultTimeout time.Duration
+	maxOutputBytes    int
+	maxWorkspaceBytes int64
+	defaultTimeout    time.Duration
 	labels         map[string]string
 	now            func() time.Time
 }
@@ -94,6 +97,10 @@ func New(opts Options) *Provider {
 	if maxOut <= 0 {
 		maxOut = defaultMaxOutputBytes
 	}
+	maxWS := opts.MaxWorkspaceBytes
+	if maxWS <= 0 {
+		maxWS = defaultMaxWorkspaceBytes
+	}
 	timeout := opts.DefaultTimeout
 	if timeout <= 0 {
 		timeout = defaultExecTimeout
@@ -107,13 +114,14 @@ func New(opts Options) *Provider {
 		labels = maps.Clone(opts.Labels)
 	}
 	return &Provider{
-		runner:         runner,
-		defaultRuntime: opts.DefaultRuntime,
-		defaultImage:   img,
-		maxOutputBytes: maxOut,
-		defaultTimeout: timeout,
-		labels:         labels,
-		now:            nowFn,
+		runner:            runner,
+		defaultRuntime:    opts.DefaultRuntime,
+		defaultImage:      img,
+		maxOutputBytes:    maxOut,
+		maxWorkspaceBytes: maxWS,
+		defaultTimeout:    timeout,
+		labels:            labels,
+		now:               nowFn,
 	}
 }
 
@@ -135,9 +143,19 @@ func (p *Provider) Acquire(ctx context.Context, spec sandbox.Spec) (sandbox.Leas
 	var stdout, stderr bytes.Buffer
 	code, err := p.runner.Run(ctx, args, nil, &stdout, &stderr)
 	if err != nil {
+		if ctx.Err() != nil {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), defaultReleaseTimeout)
+			_, _ = p.runner.Run(cleanCtx, []string{"rm", "-f", name}, nil, io.Discard, io.Discard)
+			cancel()
+		}
 		return sandbox.Lease{}, fmt.Errorf("docker acquire: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
 	}
 	if code != 0 {
+		if ctx.Err() != nil {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), defaultReleaseTimeout)
+			_, _ = p.runner.Run(cleanCtx, []string{"rm", "-f", name}, nil, io.Discard, io.Discard)
+			cancel()
+		}
 		return sandbox.Lease{}, fmt.Errorf("docker acquire exited %d: %s", code, strings.TrimSpace(stderr.String()))
 	}
 
@@ -211,8 +229,9 @@ func (p *Provider) Exec(ctx context.Context, lease sandbox.Lease, req sandbox.Ex
 	return res, nil
 }
 
-// SyncWorkspace streams hostDir into the container's /workspace using tar over stdin.
-// This works cleanly with --read-only rootfs + tmpfs /workspace and across Windows/WSL2 boundaries.
+// SyncWorkspace streams a read-only snapshot of hostDir into the container's writable tmpfs
+// /workspace directory using tar over stdin. Empty workspaces short-circuit without invoking docker exec,
+// and total streamed bytes are bounded by MaxWorkspaceBytes.
 func (p *Provider) SyncWorkspace(ctx context.Context, lease sandbox.Lease, hostDir string) error {
 	if lease.ID == "" {
 		return errors.New("sandbox lease ID is required")
@@ -225,10 +244,31 @@ func (p *Provider) SyncWorkspace(ctx context.Context, lease sandbox.Lease, hostD
 		return fmt.Errorf("workspace %q is not a directory", hostDir)
 	}
 
+	ctx, span := telemetry.Tracer("kepler.sandbox").Start(ctx, "kepler.sandbox.sync_workspace")
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("kepler.sandbox.id", lease.ID),
+		attribute.String("kepler.sandbox.runtime", lease.Runtime),
+	)
+
+	fileCount, totalBytes, err := inspectWorkspaceDir(hostDir, p.maxWorkspaceBytes)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	span.SetAttributes(
+		attribute.Int("kepler.sandbox.workspace_entries", fileCount),
+		attribute.Int64("kepler.sandbox.workspace_bytes", totalBytes),
+	)
+	if fileCount == 0 {
+		return nil
+	}
+
 	pr, pw := io.Pipe()
 	tarErrCh := make(chan error, 1)
 	go func() {
-		err := writeDirTar(hostDir, pw)
+		err := writeDirTar(hostDir, pw, p.maxWorkspaceBytes)
 		_ = pw.CloseWithError(err)
 		tarErrCh <- err
 	}()
@@ -239,13 +279,20 @@ func (p *Provider) SyncWorkspace(ctx context.Context, lease sandbox.Lease, hostD
 	tarErr := <-tarErrCh
 
 	if tarErr != nil {
+		span.RecordError(tarErr)
+		span.SetStatus(codes.Error, tarErr.Error())
 		return fmt.Errorf("archive workspace: %w", tarErr)
 	}
 	if runErr != nil {
+		span.RecordError(runErr)
+		span.SetStatus(codes.Error, runErr.Error())
 		return fmt.Errorf("sync workspace: %w (stderr: %s)", runErr, strings.TrimSpace(stderr.String()))
 	}
 	if code != 0 {
-		return fmt.Errorf("sync workspace exited %d: %s", code, strings.TrimSpace(stderr.String()))
+		err := fmt.Errorf("sync workspace exited %d: %s", code, strings.TrimSpace(stderr.String()))
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
 	}
 	return nil
 }
@@ -496,7 +543,43 @@ func formatCPUCores(milli int64) string {
 	return strconv.FormatFloat(float64(milli)/1000.0, 'f', 3, 64)
 }
 
-func writeDirTar(root string, dst io.Writer) error {
+func inspectWorkspaceDir(root string, maxBytes int64) (entries int, totalBytes int64, err error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return 0, 0, err
+	}
+	err = filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(absRoot, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		if d.Name() == ".git" && d.IsDir() {
+			return filepath.SkipDir
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		entries++
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		totalBytes += info.Size()
+		if maxBytes > 0 && totalBytes > maxBytes {
+			return fmt.Errorf("workspace size exceeds limit of %d bytes", maxBytes)
+		}
+		return nil
+	})
+	return entries, totalBytes, err
+}
+
+func writeDirTar(root string, dst io.Writer, maxBytes int64) error {
 	tw := tar.NewWriter(dst)
 	defer tw.Close()
 
@@ -504,6 +587,7 @@ func writeDirTar(root string, dst io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var written int64
 	return filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -529,17 +613,27 @@ func writeDirTar(root string, dst io.Writer) error {
 			return err
 		}
 		hdr.Name = filepath.ToSlash(rel)
+		// Normalize POSIX permissions without setuid/setgid bits across Windows/Linux hosts.
+		if d.IsDir() {
+			hdr.Mode = 0o755
+		} else {
+			hdr.Mode = 0o644
+		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
 		}
 		if d.IsDir() {
 			return nil
 		}
+		written += info.Size()
+		if maxBytes > 0 && written > maxBytes {
+			return fmt.Errorf("workspace size exceeds limit of %d bytes", maxBytes)
+		}
 		f, err := os.Open(path)
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(tw, f)
+		_, copyErr := io.Copy(tw, io.LimitReader(f, info.Size()))
 		closeErr := f.Close()
 		if copyErr != nil {
 			return copyErr
@@ -558,6 +652,7 @@ func (r *execRunner) Run(ctx context.Context, args []string, stdin io.Reader, st
 	full = append(full, args...)
 
 	cmd := exec.CommandContext(ctx, r.prefix[0], full...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
