@@ -35,10 +35,10 @@ type MaintenanceReport struct {
 // ReapOrphans scans container labels via ContainerLister and destroys leaked orphan
 // or over-age containers belonging to the Warm Pool.
 func (p *Provider) ReapOrphans(ctx context.Context) (ReapReport, error) {
-	return p.reapOrphans(ctx, false)
+	return p.reapOrphans(ctx, false, false)
 }
 
-func (p *Provider) reapOrphans(ctx context.Context, startup bool) (ReapReport, error) {
+func (p *Provider) reapOrphans(ctx context.Context, startup, closing bool) (ReapReport, error) {
 	if p.lister == nil {
 		return ReapReport{}, nil
 	}
@@ -63,7 +63,7 @@ func (p *Provider) reapOrphans(ctx context.Context, startup bool) (ReapReport, e
 		if isTrackedContainer(tracked, c.ID, c.Name) {
 			continue
 		}
-		reason, reap := p.shouldReapContainer(c, now, startup)
+		reason, reap := p.shouldReapContainer(c, now, startup, closing)
 		if !reap {
 			continue
 		}
@@ -98,13 +98,17 @@ func (p *Provider) reapOrphans(ctx context.Context, startup bool) (ReapReport, e
 	return report, nil
 }
 
-func (p *Provider) shouldReapContainer(c sandbox.ContainerInfo, now time.Time, startup bool) (string, bool) {
+func (p *Provider) shouldReapContainer(c sandbox.ContainerInfo, now time.Time, startup, closing bool) (string, bool) {
 	cInst := strings.TrimSpace(c.Labels[sandbox.LabelInstance])
 	sameInstance := p.instanceID != "" && cInst == p.instanceID
 	hasCreated := !c.CreatedAt.IsZero()
 	var age time.Duration
 	if hasCreated {
 		age = now.Sub(c.CreatedAt)
+	}
+
+	if closing && sameInstance {
+		return "close_orphan", true
 	}
 
 	if startup && (sameInstance || p.reapAllOnStart) {
@@ -312,7 +316,7 @@ func (p *Provider) maintenanceLoop() {
 		case <-hcCh:
 			p.MaintainIdle(p.runCtx)
 		case <-reapCh:
-			if _, err := p.reapOrphans(p.runCtx, false); err != nil && p.runCtx.Err() == nil {
+			if _, err := p.reapOrphans(p.runCtx, false, false); err != nil && p.runCtx.Err() == nil {
 				p.logger.Warn("periodic sandbox orphan reap failed", "error", err)
 			}
 		}
