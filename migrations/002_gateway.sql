@@ -1,4 +1,4 @@
--- Kepler MCP Gateway 幂等与审计表结构（W3）
+-- Kepler MCP Gateway idempotency and audit tables (W3)
 
 CREATE TABLE IF NOT EXISTS tool_idempotency (
     idempotency_key TEXT PRIMARY KEY,
