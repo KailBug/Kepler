@@ -87,6 +87,7 @@ func (p *Provider) reapOrphans(ctx context.Context, startup, closing bool) (Reap
 		p.reaped++
 		p.destroyed++
 		p.mu.Unlock()
+		p.metrics.recordReap("orphan")
 		p.logger.Info("sandbox reaper removed leaked/expired container",
 			"container_id", c.ID,
 			"name", c.Name,
@@ -172,6 +173,7 @@ func (p *Provider) MaintainIdle(ctx context.Context) MaintenanceReport {
 	if len(expired) > 0 {
 		report.Rotated = len(expired)
 		for _, inst := range expired {
+			p.metrics.recordReap("rotated")
 			p.destroyTrackedRelease(ctx, inst.lease, "idle_max_age")
 		}
 		p.triggerReplenish()
@@ -218,6 +220,7 @@ func (p *Provider) MaintainIdle(ctx context.Context) MaintenanceReport {
 
 		if removed {
 			report.Unhealthy++
+			p.metrics.recordReap("unhealthy")
 			p.logger.Warn("removing unhealthy idle sandbox container",
 				"lease_id", cand.lease.ID,
 				"spec_key", cand.specKey,
