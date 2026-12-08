@@ -209,3 +209,43 @@ func TestSessionAndTaskCancelRESTAndSSE(t *testing.T) {
 		t.Fatalf("expected task2 cancelled, got %+v err=%v", gotTask2, err)
 	}
 }
+
+func TestStatusEndpointExposesSandboxPoolStats(t *testing.T) {
+	srv := api.NewServer("127.0.0.1:0", func() []string { return []string{"telemetry", "runtime", "gateway", "api"} }, nil)
+	ts := httptest.NewServer(srv.Mux())
+	defer ts.Close()
+
+	// Without provider -> sandboxPool field omitted.
+	resp, err := http.Get(ts.URL + "/api/v1/status")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/status (no pool): resp=%v err=%v", resp, err)
+	}
+	var body1 map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body1)
+	resp.Body.Close()
+	if _, exists := body1["sandboxPool"]; exists {
+		t.Fatalf("expected sandboxPool omitted when unset, got %+v", body1)
+	}
+
+	// With provider -> sandboxPool snapshot rendered cleanly.
+	srv.SetSandboxPoolStatsProvider(func() any {
+		return map[string]any{
+			"idle":             2,
+			"inUse":            1,
+			"hitRate":          0.9,
+			"avgWarmLatencyMs": 512.5,
+		}
+	})
+	resp, err = http.Get(ts.URL + "/api/v1/status")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/status (with pool): resp=%v err=%v", resp, err)
+	}
+	var body2 struct {
+		SandboxPool map[string]any `json:"sandboxPool"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&body2)
+	resp.Body.Close()
+	if body2.SandboxPool["idle"] != float64(2) || body2.SandboxPool["hitRate"] != float64(0.9) || body2.SandboxPool["avgWarmLatencyMs"] != float64(512.5) {
+		t.Fatalf("unexpected sandboxPool payload: %+v", body2.SandboxPool)
+	}
+}
