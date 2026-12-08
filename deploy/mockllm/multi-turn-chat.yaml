@@ -1,10 +1,10 @@
 name: multi-turn-chat
-description: "跨用户轮次（scope=session）的多轮确定性回复剧本，可无状态重放"
+description: "Deterministic multi-turn reply scenario across user turns (scope=session) for stateless replay"
 model: mock-multi-turn
 scope: session
 on_exhausted: repeat_last
 chunk_size: 6
 steps:
-  - content: "第 1 轮已收到：{{last_user}}。请继续提供下一步要求。"
-  - content: "第 2 轮已确认：{{last_user}}。还有什么需要补充的吗？"
-  - content: "第 3 轮收尾：已基于“{{last_user}}”完成全部对话。"
+  - content: "Turn 1 received: {{last_user}}. Please provide the next requirement."
+  - content: "Turn 2 confirmed: {{last_user}}. Anything else to add?"
+  - content: "Turn 3 complete: finished the conversation based on \"{{last_user}}\"."
