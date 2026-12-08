@@ -14,10 +14,10 @@ tools:
     effect: allow
   http_proxy:
     effect: require_approval
-    reason: "外部凭证代理需人工审批"
+    reason: "external credential proxy requires manual approval"
   shell_exec:
     effect: deny
-    reason: "生产环境禁止直接执行宿主机 shell"
+    reason: "direct host shell execution is forbidden in production"
 `
 	dir := t.TempDir()
 	path := filepath.Join(dir, "policy.yaml")
