@@ -43,10 +43,10 @@ default_effect: allow
 tools:
   python_exec:
     effect: deny
-    reason: "仅测试策略拒绝"
+    reason: "denied by test policy only"
   http_proxy:
     effect: require_approval
-    reason: "外部凭证代理需审批"
+    reason: "external credential proxy requires approval"
 `
 	if err := os.WriteFile(policyPath, []byte(policyYAML), 0o644); err != nil {
 		t.Fatalf("write policy.yaml: %v", err)
@@ -174,7 +174,7 @@ tools:
 	}
 	rawDeny, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(rawDeny), `"isError":true`) || !strings.Contains(string(rawDeny), "仅测试策略拒绝") {
+	if !strings.Contains(string(rawDeny), `"isError":true`) || !strings.Contains(string(rawDeny), "denied by test policy only") {
 		t.Fatalf("expected policy denial response, got %s", rawDeny)
 	}
 
