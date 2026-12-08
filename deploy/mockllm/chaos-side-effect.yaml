@@ -1,5 +1,5 @@
 name: chaos-side-effect
-description: "混沌压测用多步剧本：两次带幂等保护的工具调用后给出收尾确认"
+description: "Multi-step chaos testing scenario: two idempotent tool calls followed by a final confirmation"
 model: mock-chaos
 scope: turn
 on_exhausted: repeat_last
