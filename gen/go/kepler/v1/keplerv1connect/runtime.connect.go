@@ -130,17 +130,17 @@ var (
 
 // WorkerServiceClient is a client for the kepler.v1.WorkerService service.
 type WorkerServiceClient interface {
-	// 注册 Worker 节点并声明能力（支持的 agent_id / 工具集 / 版本）
+	// Register a Worker node and declare capabilities (supported agent_id / toolset / version)
 	RegisterWorker(context.Context, *v1.RegisterWorkerRequest) (*v1.RegisterWorkerResponse, error)
-	// 周期性上报存活心跳
+	// Periodically report liveness heartbeat
 	Heartbeat(context.Context, *v1.HeartbeatRequest) (*v1.HeartbeatResponse, error)
-	// 主动拉取一个待执行任务（对应 PG SELECT ... FOR UPDATE SKIP LOCKED）
+	// Actively pull a pending task (backed by PG SELECT ... FOR UPDATE SKIP LOCKED)
 	AcquireTask(context.Context, *v1.AcquireTaskRequest) (*v1.AcquireTaskResponse, error)
-	// 续约租约，防止长任务执行期间租约过期被其他 Worker 接管
+	// Renew lease to prevent expiry and takeover by another Worker during long tasks
 	RenewLease(context.Context, *v1.RenewLeaseRequest) (*v1.RenewLeaseResponse, error)
-	// Write-Ahead 事件追加：必须校验 lease_id 与 epoch，拒绝僵尸 Worker 写入
+	// Write-ahead event append: validates lease_id and epoch, rejecting zombie Workers
 	AppendEvents(context.Context, *v1.AppendEventsRequest) (*v1.AppendEventsResponse, error)
-	// 标记当前任务完成 / 挂起审批 / 失败
+	// Mark the current task as completed / suspended for approval / failed
 	CompleteTask(context.Context, *v1.CompleteTaskRequest) (*v1.CompleteTaskResponse, error)
 	SuspendTask(context.Context, *v1.SuspendTaskRequest) (*v1.SuspendTaskResponse, error)
 	FailTask(context.Context, *v1.FailTaskRequest) (*v1.FailTaskResponse, error)
@@ -154,17 +154,17 @@ func NewWorkerServiceClient(client *connect.Client) WorkerServiceClient {
 
 // WorkerServiceHandler is an implementation of the kepler.v1.WorkerService service.
 type WorkerServiceHandler interface {
-	// 注册 Worker 节点并声明能力（支持的 agent_id / 工具集 / 版本）
+	// Register a Worker node and declare capabilities (supported agent_id / toolset / version)
 	RegisterWorker(context.Context, *v1.RegisterWorkerRequest) (*v1.RegisterWorkerResponse, error)
-	// 周期性上报存活心跳
+	// Periodically report liveness heartbeat
 	Heartbeat(context.Context, *v1.HeartbeatRequest) (*v1.HeartbeatResponse, error)
-	// 主动拉取一个待执行任务（对应 PG SELECT ... FOR UPDATE SKIP LOCKED）
+	// Actively pull a pending task (backed by PG SELECT ... FOR UPDATE SKIP LOCKED)
 	AcquireTask(context.Context, *v1.AcquireTaskRequest) (*v1.AcquireTaskResponse, error)
-	// 续约租约，防止长任务执行期间租约过期被其他 Worker 接管
+	// Renew lease to prevent expiry and takeover by another Worker during long tasks
 	RenewLease(context.Context, *v1.RenewLeaseRequest) (*v1.RenewLeaseResponse, error)
-	// Write-Ahead 事件追加：必须校验 lease_id 与 epoch，拒绝僵尸 Worker 写入
+	// Write-ahead event append: validates lease_id and epoch, rejecting zombie Workers
 	AppendEvents(context.Context, *v1.AppendEventsRequest) (*v1.AppendEventsResponse, error)
-	// 标记当前任务完成 / 挂起审批 / 失败
+	// Mark the current task as completed / suspended for approval / failed
 	CompleteTask(context.Context, *v1.CompleteTaskRequest) (*v1.CompleteTaskResponse, error)
 	SuspendTask(context.Context, *v1.SuspendTaskRequest) (*v1.SuspendTaskResponse, error)
 	FailTask(context.Context, *v1.FailTaskRequest) (*v1.FailTaskResponse, error)
