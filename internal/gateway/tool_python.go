@@ -22,11 +22,11 @@ var pythonExecSchema = json.RawMessage(`{
 	"properties": {
 		"code": {
 			"type": "string",
-			"description": "要执行的 Python 3 代码"
+			"description": "Python 3 code to execute"
 		},
 		"timeout_seconds": {
 			"type": "integer",
-			"description": "超时时间（秒），默认 15，最大 60",
+			"description": "Timeout in seconds, default 15, max 60",
 			"minimum": 1,
 			"maximum": 60
 		}
@@ -58,7 +58,7 @@ func NewPythonExecToolWithOptions(opts PythonExecOptions) Tool {
 	return Tool{
 		Metadata: ToolMetadata{
 			Name:            "python_exec",
-			Description:     "在隔离的安全沙箱（断网、只读根文件系统、独立会话工作区 tmpfs、资源受限）中执行 Python 3 代码，返回标准输出、标准错误和退出码。",
+			Description:     "Execute Python 3 code inside an isolated secure sandbox (no network, read-only root filesystem, isolated per-session tmpfs workspace, resource-limited), returning stdout, stderr, and exit code.",
 			InputSchema:     pythonExecSchema,
 			RequireApproval: false,
 		},
