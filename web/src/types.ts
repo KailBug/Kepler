@@ -1,5 +1,5 @@
-// Kepler 控制台前端协议类型：与 Harness @kepler/protocol 事件模型同源，
-// 并叠加 Kepler 专属的运行态字段（agentId / activeWorkerId / leaseEpoch / traceId / workers / tools / audit）。
+// Kepler Console frontend protocol types: aligned with the Harness @kepler/protocol event model,
+// extended with Kepler runtime fields (agentId / activeWorkerId / leaseEpoch / traceId / workers / tools / audit).
 
 export type SessionStatus = 'idle' | 'running' | 'waiting_approval'
 export type TurnStatus = 'completed' | 'max-steps' | 'suspended' | 'failed' | 'cancelled'
