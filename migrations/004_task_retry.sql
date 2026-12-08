@@ -1,4 +1,4 @@
--- Kepler Durable Runtime 任务重试/死信与幂等锁租约扩展（M2-W1-S1）
+-- Kepler Durable Runtime task retry/dead-letter and idempotency lock lease extensions (M2-W1-S1)
 
 ALTER TABLE IF EXISTS tasks
     ADD COLUMN IF NOT EXISTS attempts               INT    NOT NULL DEFAULT 0,
