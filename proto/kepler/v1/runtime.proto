@@ -7,21 +7,21 @@ option go_package = "github.com/KailBug/Kepler/gen/go/kepler/v1;keplerv1";
 import "kepler/v1/events.proto";
 
 // ============================================================================
-// Worker 面：Kepler-Harness（无状态 Worker）与 keplerd Runtime 之间的协议
+// Worker plane: protocol between Kepler-Harness (stateless Worker) and keplerd Runtime
 // ============================================================================
 
 service WorkerService {
-  // 注册 Worker 节点并声明能力（支持的 agent_id / 工具集 / 版本）
+  // Register a Worker node and declare capabilities (supported agent_id / toolset / version)
   rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
-  // 周期性上报存活心跳
+  // Periodically report liveness heartbeat
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
-  // 主动拉取一个待执行任务（对应 PG SELECT ... FOR UPDATE SKIP LOCKED）
+  // Actively pull a pending task (backed by PG SELECT ... FOR UPDATE SKIP LOCKED)
   rpc AcquireTask(AcquireTaskRequest) returns (AcquireTaskResponse);
-  // 续约租约，防止长任务执行期间租约过期被其他 Worker 接管
+  // Renew lease to prevent expiry and takeover by another Worker during long tasks
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
-  // Write-Ahead 事件追加：必须校验 lease_id 与 epoch，拒绝僵尸 Worker 写入
+  // Write-ahead event append: validates lease_id and epoch, rejecting zombie Workers
   rpc AppendEvents(AppendEventsRequest) returns (AppendEventsResponse);
-  // 标记当前任务完成 / 挂起审批 / 失败
+  // Mark the current task as completed / suspended for approval / failed
   rpc CompleteTask(CompleteTaskRequest) returns (CompleteTaskResponse);
   rpc SuspendTask(SuspendTaskRequest) returns (SuspendTaskResponse);
   rpc FailTask(FailTaskRequest) returns (FailTaskResponse);
@@ -29,7 +29,7 @@ service WorkerService {
 
 message Lease {
   string lease_id = 1;
-  // 单调递增的租约代际号（fencing token），所有写入必须携带并严格匹配
+  // Monotonically increasing lease generation (fencing token); all writes must supply and strictly match it
   int64 epoch = 2;
   int64 expires_at_ms = 3;
 }
@@ -40,9 +40,9 @@ message WorkerTask {
   string turn_id = 3;
   string agent_id = 4;
   Lease lease = 5;
-  // 该会话的完整历史事件，用于 Harness 通过 sessions.restore 恢复状态后 resume
+  // Full historical events of the session so Harness can restore state via sessions.restore and resume
   repeated SessionEvent events = 6;
-  // 全链路追踪上下文（W3C traceparent）
+  // End-to-end distributed tracing context (W3C traceparent)
   string traceparent = 7;
 }
 
@@ -63,19 +63,19 @@ message HeartbeatRequest {
 }
 
 message HeartbeatResponse {
-  // 已被取消、需要该 Worker 立即中止执行的任务 ID 列表
+  // Task IDs that have been cancelled and must be aborted immediately by this Worker
   repeated string cancel_task_ids = 1;
 }
 
 message AcquireTaskRequest {
   string worker_id = 1;
   repeated string capabilities = 2;
-  // 长轮询等待超时时间（毫秒）
+  // Long-polling wait timeout in milliseconds
   int32 wait_timeout_ms = 3;
 }
 
 message AcquireTaskResponse {
-  // 若超时无任务则为空
+  // Empty if no task became available before timeout
   WorkerTask task = 1;
 }
 
@@ -87,7 +87,7 @@ message RenewLeaseRequest {
 
 message RenewLeaseResponse {
   Lease lease = 1;
-  // 当任务或所属会话已被取消时为 true，Worker 收到后应立即触发 AbortController 中止执行
+  // True when the task or its session has been cancelled; the Worker should immediately abort via AbortController
   bool cancel_requested = 2;
 }
 
@@ -130,7 +130,7 @@ message FailTaskRequest {
 message FailTaskResponse {}
 
 // ============================================================================
-// 用户面：Kepler 控制台 / 客户端与 keplerd 之间的协议（与 Harness 用户面同源）
+// User plane: protocol between Kepler Console / clients and keplerd (shared with Harness user plane)
 // ============================================================================
 
 service SessionService {
