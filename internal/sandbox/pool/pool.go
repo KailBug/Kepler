@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/KailBug/Kepler/internal/sandbox"
+	"go.opentelemetry.io/otel/metric"
 )
 
 const (
@@ -93,6 +94,8 @@ type Options struct {
 	Lister sandbox.ContainerLister
 	// HealthChecker overrides idle container health checks (defaults to inner if it implements sandbox.HealthChecker).
 	HealthChecker sandbox.HealthChecker
+	// Meter optionally overrides the OpenTelemetry meter used for Warm Pool metrics.
+	Meter metric.Meter
 	// Logger receives lifecycle and error logs (default slog.Default()).
 	Logger *slog.Logger
 	// Now overrides time.Now for deterministic tests.
@@ -124,11 +127,16 @@ type Stats struct {
 	WarmSuccesses   int64         `json:"warmSuccesses"`
 	WarmErrors      int64         `json:"warmErrors"`
 	Destroyed       int64         `json:"destroyed"`
-	Rotated         int64         `json:"rotated"`
-	Unhealthy       int64         `json:"unhealthy"`
-	Reaped          int64         `json:"reaped"`
-	LastWarmLatency time.Duration `json:"lastWarmLatencyNs"`
-	Buckets         []BucketStats `json:"buckets"`
+	Rotated           int64         `json:"rotated"`
+	Unhealthy         int64         `json:"unhealthy"`
+	Reaped            int64         `json:"reaped"`
+	LastWarmLatency   time.Duration `json:"lastWarmLatencyNs"`
+	AvgWarmLatency    time.Duration `json:"avgWarmLatencyNs"`
+	MaxWarmLatency    time.Duration `json:"maxWarmLatencyNs"`
+	LastWarmLatencyMs float64       `json:"lastWarmLatencyMs"`
+	AvgWarmLatencyMs  float64       `json:"avgWarmLatencyMs"`
+	MaxWarmLatencyMs  float64       `json:"maxWarmLatencyMs"`
+	Buckets           []BucketStats `json:"buckets"`
 }
 
 type idleInstance struct {
@@ -176,6 +184,7 @@ type Provider struct {
 	reapAllOnStart       bool
 	lister               sandbox.ContainerLister
 	healthChecker        sandbox.HealthChecker
+	metrics              *poolMetrics
 	logger               *slog.Logger
 	now                  func() time.Time
 	startedAt            time.Time
@@ -206,6 +215,8 @@ type Provider struct {
 	unhealthy       int64
 	reaped          int64
 	lastWarmLatency time.Duration
+	warmLatencySum  time.Duration
+	warmLatencyMax  time.Duration
 
 	closed bool
 	wg     sync.WaitGroup
@@ -341,6 +352,12 @@ func New(inner sandbox.Provider, opts Options) (*Provider, error) {
 		stateCh:              make(chan struct{}),
 	}
 
+	if m, err := newPoolMetrics(p, opts.Meter); err == nil {
+		p.metrics = m
+	} else {
+		p.logger.Warn("failed to initialize sandbox pool otel metrics", "error", err)
+	}
+
 	if p.lister != nil && !opts.DisableStartupReap {
 		reapCtx, cancel := context.WithTimeout(context.Background(), defaultStartupReapTimeout)
 		if _, err := p.reapOrphans(reapCtx, true, false); err != nil {
@@ -461,6 +478,7 @@ func (p *Provider) Acquire(ctx context.Context, spec sandbox.Spec) (sandbox.Leas
 				p.rotated++
 				p.mu.Unlock()
 
+				p.metrics.recordReap("rotated")
 				p.destroyTrackedRelease(ctx, inst.lease, "acquire_max_age")
 				p.triggerReplenish()
 				continue
@@ -479,6 +497,7 @@ func (p *Provider) Acquire(ctx context.Context, spec sandbox.Spec) (sandbox.Leas
 					p.mu.Lock()
 					p.unhealthy++
 					p.mu.Unlock()
+					p.metrics.recordReap("unhealthy")
 					p.logger.Warn("discarding unhealthy idle sandbox container on acquire",
 						"lease_id", inst.lease.ID,
 						"error", hcErr,
@@ -505,6 +524,7 @@ func (p *Provider) Acquire(ctx context.Context, spec sandbox.Spec) (sandbox.Leas
 				p.hits++
 				p.mu.Unlock()
 
+				p.metrics.recordAcquire("hit", norm.Runtime)
 				p.triggerReplenish()
 				return inst.lease, nil
 			}
@@ -515,6 +535,7 @@ func (p *Provider) Acquire(ctx context.Context, spec sandbox.Spec) (sandbox.Leas
 			p.hits++
 			p.mu.Unlock()
 
+			p.metrics.recordAcquire("hit", norm.Runtime)
 			p.triggerReplenish()
 			return inst.lease, nil
 		}
@@ -575,6 +596,7 @@ func (p *Provider) coldAcquire(ctx context.Context, key string, spec sandbox.Spe
 	p.misses++
 	p.mu.Unlock()
 
+	p.metrics.recordAcquire("miss", spec.Runtime)
 	p.triggerReplenish()
 	return lease, nil
 }
@@ -676,6 +698,9 @@ func (p *Provider) Close(ctx context.Context) error {
 	p.mu.Unlock()
 
 	p.runCancel()
+	if !alreadyClosed {
+		p.metrics.unregister()
+	}
 
 	// Destroy drained idle instances concurrently.
 	var (
@@ -750,27 +775,39 @@ func (p *Provider) Stats() Stats {
 	if totalReq := p.hits + p.misses; totalReq > 0 {
 		hitRate = float64(p.hits) / float64(totalReq)
 	}
+	var avgWarm time.Duration
+	if p.warmSuccesses > 0 {
+		avgWarm = p.warmLatencySum / time.Duration(p.warmSuccesses)
+	}
+	toMs := func(d time.Duration) float64 {
+		return float64(d) / float64(time.Millisecond)
+	}
 
 	return Stats{
-		MinIdle:         p.minIdle,
-		MaxTotal:        p.maxTotal,
-		Idle:            p.idleCount,
-		InUse:           p.inUseCount,
-		Warming:         p.warmingCount,
-		ColdStarting:    p.coldStarting,
-		Releasing:       p.releasingCount,
-		Total:           p.totalLocked(),
-		Hits:            p.hits,
-		Misses:          p.misses,
-		HitRate:         hitRate,
-		WarmSuccesses:   p.warmSuccesses,
-		WarmErrors:      p.warmErrors,
-		Destroyed:       p.destroyed,
-		Rotated:         p.rotated,
-		Unhealthy:       p.unhealthy,
-		Reaped:          p.reaped,
-		LastWarmLatency: p.lastWarmLatency,
-		Buckets:         buckets,
+		MinIdle:           p.minIdle,
+		MaxTotal:          p.maxTotal,
+		Idle:              p.idleCount,
+		InUse:             p.inUseCount,
+		Warming:           p.warmingCount,
+		ColdStarting:      p.coldStarting,
+		Releasing:         p.releasingCount,
+		Total:             p.totalLocked(),
+		Hits:              p.hits,
+		Misses:            p.misses,
+		HitRate:           hitRate,
+		WarmSuccesses:     p.warmSuccesses,
+		WarmErrors:        p.warmErrors,
+		Destroyed:         p.destroyed,
+		Rotated:           p.rotated,
+		Unhealthy:         p.unhealthy,
+		Reaped:            p.reaped,
+		LastWarmLatency:   p.lastWarmLatency,
+		AvgWarmLatency:    avgWarm,
+		MaxWarmLatency:    p.warmLatencyMax,
+		LastWarmLatencyMs: toMs(p.lastWarmLatency),
+		AvgWarmLatencyMs:  toMs(avgWarm),
+		MaxWarmLatencyMs:  toMs(p.warmLatencyMax),
+		Buckets:           buckets,
 	}
 }
 
@@ -901,6 +938,7 @@ func (p *Provider) warmOne(key string, spec sandbox.Spec) {
 		p.broadcastStateChangedLocked()
 		p.mu.Unlock()
 
+		p.metrics.recordWarm("error", spec.Runtime, elapsed)
 		if !closed && p.runCtx.Err() == nil {
 			p.logger.Warn("pool background warmup failed", "spec_key", key, "runtime", spec.Runtime, "error", err)
 			p.scheduleRetryAfterBackoff()
@@ -933,9 +971,14 @@ func (p *Provider) warmOne(key string, spec sandbox.Spec) {
 	p.idleCount++
 	p.warmSuccesses++
 	p.lastWarmLatency = elapsed
+	p.warmLatencySum += elapsed
+	if elapsed > p.warmLatencyMax {
+		p.warmLatencyMax = elapsed
+	}
 	p.broadcastStateChangedLocked()
 	p.mu.Unlock()
 
+	p.metrics.recordWarm("ok", spec.Runtime, elapsed)
 	p.triggerReplenish()
 }
 
