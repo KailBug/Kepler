@@ -1,5 +1,5 @@
-# Kepler 声明式工具治理策略示例（通过 KEPLER_POLICY_FILE 指定路径加载）
-# 支持的 effect：allow | require_approval | deny
+# Example declarative tool governance policy for Kepler (loaded via KEPLER_POLICY_FILE)
+# Supported effects: allow | require_approval | deny
 
 default_effect: allow
 
@@ -8,4 +8,4 @@ tools:
     effect: allow
   http_proxy:
     effect: require_approval
-    reason: "调用外部受控服务（含网关凭证注入）必须经过人工审批"
+    reason: "Calling external controlled services (with gateway credential injection) requires human approval"
