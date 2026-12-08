@@ -1,5 +1,5 @@
--- Kepler Sandbox Workspace 生命周期持久化表（M2-W4-S4）
--- 状态机：created -> bound -> archived -> deleted
+-- Kepler Sandbox Workspace lifecycle persistence table (M2-W4-S4)
+-- State machine: created -> bound -> archived -> deleted
 
 CREATE TABLE IF NOT EXISTS workspaces (
     id             TEXT PRIMARY KEY,
