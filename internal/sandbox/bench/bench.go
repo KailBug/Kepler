@@ -72,8 +72,7 @@ type Report struct {
 // DefaultPrintRequest returns the canonical minimal Python print workload used for baseline measurements.
 func DefaultPrintRequest() sandbox.ExecRequest {
 	return sandbox.ExecRequest{
-		Command: []string{"python3", "-"},
-		Stdin:   fmt.Sprintf("print(%q)\n", defaultStdout),
+		Command: []string{"python3", "-c", fmt.Sprintf("print(%q)", defaultStdout)},
 		Timeout: 15 * time.Second,
 	}
 }
