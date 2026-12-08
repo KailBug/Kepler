@@ -24,7 +24,7 @@ const (
 type Lease struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	LeaseId string                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
-	// 单调递增的租约代际号（fencing token），所有写入必须携带并严格匹配
+	// Monotonically increasing lease generation (fencing token); all writes must supply and strictly match it
 	Epoch         int64 `protobuf:"varint,2,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	ExpiresAtMs   int64 `protobuf:"varint,3,opt,name=expires_at_ms,json=expiresAtMs,proto3" json:"expires_at_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -89,9 +89,9 @@ type WorkerTask struct {
 	TurnId    string                 `protobuf:"bytes,3,opt,name=turn_id,json=turnId,proto3" json:"turn_id,omitempty"`
 	AgentId   string                 `protobuf:"bytes,4,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	Lease     *Lease                 `protobuf:"bytes,5,opt,name=lease,proto3" json:"lease,omitempty"`
-	// 该会话的完整历史事件，用于 Harness 通过 sessions.restore 恢复状态后 resume
+	// Full historical events of the session so Harness can restore state via sessions.restore and resume
 	Events []*SessionEvent `protobuf:"bytes,6,rep,name=events,proto3" json:"events,omitempty"`
-	// 全链路追踪上下文（W3C traceparent）
+	// End-to-end distributed tracing context (W3C traceparent)
 	Traceparent   string `protobuf:"bytes,7,opt,name=traceparent,proto3" json:"traceparent,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -342,7 +342,7 @@ func (x *HeartbeatRequest) GetActiveTasks() int32 {
 
 type HeartbeatResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// 已被取消、需要该 Worker 立即中止执行的任务 ID 列表
+	// Task IDs that have been cancelled and must be aborted immediately by this Worker
 	CancelTaskIds []string `protobuf:"bytes,1,rep,name=cancel_task_ids,json=cancelTaskIds,proto3" json:"cancel_task_ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -389,7 +389,7 @@ type AcquireTaskRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	WorkerId     string                 `protobuf:"bytes,1,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
 	Capabilities []string               `protobuf:"bytes,2,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
-	// 长轮询等待超时时间（毫秒）
+	// Long-polling wait timeout in milliseconds
 	WaitTimeoutMs int32 `protobuf:"varint,3,opt,name=wait_timeout_ms,json=waitTimeoutMs,proto3" json:"wait_timeout_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -448,7 +448,7 @@ func (x *AcquireTaskRequest) GetWaitTimeoutMs() int32 {
 
 type AcquireTaskResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// 若超时无任务则为空
+	// Empty if no task became available before timeout
 	Task          *WorkerTask `protobuf:"bytes,1,opt,name=task,proto3" json:"task,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -554,7 +554,7 @@ func (x *RenewLeaseRequest) GetEpoch() int64 {
 type RenewLeaseResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Lease *Lease                 `protobuf:"bytes,1,opt,name=lease,proto3" json:"lease,omitempty"`
-	// 当任务或所属会话已被取消时为 true，Worker 收到后应立即触发 AbortController 中止执行
+	// True when the task or its session has been cancelled; the Worker should immediately abort via AbortController
 	CancelRequested bool `protobuf:"varint,2,opt,name=cancel_requested,json=cancelRequested,proto3" json:"cancel_requested,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
