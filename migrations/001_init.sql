@@ -1,5 +1,5 @@
--- Kepler Durable Runtime 初始表结构（W2）
--- 四张核心表：sessions / events / tasks / workers
+-- Initial Kepler Durable Runtime schema (W2)
+-- Four core tables: sessions / events / tasks / workers
 
 CREATE TABLE IF NOT EXISTS sessions (
     id               TEXT PRIMARY KEY,
