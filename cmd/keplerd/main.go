@@ -160,9 +160,10 @@ func (m *runtimeModule) Stop(ctx context.Context) error {
 func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api.Server, error) {
 	reg := module.NewRegistry()
 	tel := telemetry.NewModule(telemetry.Options{
-		ServiceName:  "keplerd",
-		OTLPEndpoint: cfg.OTLPEndpoint,
-		Logger:       logger,
+		ServiceName:         "keplerd",
+		OTLPEndpoint:        cfg.OTLPEndpoint,
+		OTLPMetricsEndpoint: cfg.OTLPMetricsEndpoint,
+		Logger:              logger,
 	})
 	srv := api.NewServer(cfg.HTTPAddr, reg.Names, logger)
 	srv.SetJaegerUIURL(cfg.JaegerUIURL)
@@ -186,6 +187,12 @@ func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api
 		SandboxPoolReapInterval: cfg.SandboxPoolReapInterval,
 		WorkspaceRootDir:        cfg.WorkspaceDir,
 		ProxyTargets:            cfg.ProxyTargets,
+	})
+	srv.SetSandboxPoolStatsProvider(func() any {
+		if wp := gw.SandboxPool(); wp != nil {
+			return wp.Stats()
+		}
+		return nil
 	})
 
 	for _, mod := range []module.Module{tel, rt, gw, srv} {
