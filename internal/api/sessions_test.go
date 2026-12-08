@@ -158,7 +158,7 @@ func TestSessionAndTaskCancelRESTAndSSE(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	_, _, task, err := store.SubmitUserMessage(context.Background(), sess.ID, "会被取消的任务")
+	_, _, task, err := store.SubmitUserMessage(context.Background(), sess.ID, "task to be cancelled")
 	if err != nil {
 		t.Fatalf("SubmitUserMessage: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestSessionAndTaskCancelRESTAndSSE(t *testing.T) {
 	}
 
 	// Also verify POST /api/tasks/{id}/cancel on a second task.
-	_, _, task2, err := store.SubmitUserMessage(context.Background(), sess.ID, "按任务ID取消")
+	_, _, task2, err := store.SubmitUserMessage(context.Background(), sess.ID, "cancel by task ID")
 	if err != nil {
 		t.Fatalf("SubmitUserMessage(2): %v", err)
 	}
