@@ -69,7 +69,7 @@ func TestWorkerServiceConnectRPC(t *testing.T) {
 	}()
 
 	time.Sleep(40 * time.Millisecond)
-	turnID, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "你好 Kepler")
+	turnID, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "Hello Kepler")
 	if err != nil {
 		t.Fatalf("SubmitUserMessage: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestWorkerServiceConnectRPC(t *testing.T) {
 			{
 				TurnId: turnID,
 				Payload: &keplerv1.SessionEvent_Assistant{
-					Assistant: &keplerv1.AssistantEvent{Text: "你好！"},
+					Assistant: &keplerv1.AssistantEvent{Text: "Hello!"},
 				},
 			},
 			{
@@ -161,7 +161,7 @@ func TestWorkerServiceDeadLetterBroadcastsSessionUpdate(t *testing.T) {
 	notifyCh, unsub := notifier.Subscribe(sess.ID)
 	defer unsub()
 
-	if _, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "单次尝试超时死信"); err != nil {
+	if _, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "single-attempt timeout dead-letter"); err != nil {
 		t.Fatalf("SubmitUserMessage: %v", err)
 	}
 	acqResp, err := svc.AcquireTask(ctx, &keplerv1.AcquireTaskRequest{WorkerId: "w-1", WaitTimeoutMs: 50})
