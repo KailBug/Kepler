@@ -21,7 +21,7 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// 会话级运行状态（与 Harness @kepler/protocol 保持语义一致）
+// Session-level runtime status (semantically aligned with Harness @kepler/protocol)
 type SessionStatus int32
 
 const (
@@ -74,7 +74,7 @@ func (SessionStatus) EnumDescriptor() ([]byte, []int) {
 	return file_kepler_v1_events_proto_rawDescGZIP(), []int{0}
 }
 
-// 单个 Turn 的终结状态
+// Terminal status of a single Turn
 type TurnStatus int32
 
 const (
@@ -137,7 +137,7 @@ type ToolCall struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Id    string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	Name  string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	// JSON 字符串格式的工具入参
+	// Tool input arguments encoded as a JSON string
 	Arguments     string `protobuf:"bytes,3,opt,name=arguments,proto3" json:"arguments,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -538,7 +538,7 @@ func (x *TurnEndedEvent) GetError() string {
 	return ""
 }
 
-// 不可变事件信封：会话 = 这些事件组成的只追加日志
+// Immutable event envelope: a session is the append-only log of these events
 type SessionEvent struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Id        string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -725,7 +725,7 @@ func (*SessionEvent_ApprovalResolved) isSessionEvent_Payload() {}
 
 func (*SessionEvent_TurnEnded) isSessionEvent_Payload() {}
 
-// 会话元信息（Kepler 侧在 Harness 子集基础上补充多 Agent 与运行态字段）
+// Session metadata (extends the Harness subset with multi-agent and runtime fields)
 type SessionInfo struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	Id          string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -735,7 +735,7 @@ type SessionInfo struct {
 	CreatedAtMs int64                  `protobuf:"varint,5,opt,name=created_at_ms,json=createdAtMs,proto3" json:"created_at_ms,omitempty"`
 	UpdatedAtMs int64                  `protobuf:"varint,6,opt,name=updated_at_ms,json=updatedAtMs,proto3" json:"updated_at_ms,omitempty"`
 	LastSeq     int64                  `protobuf:"varint,7,opt,name=last_seq,json=lastSeq,proto3" json:"last_seq,omitempty"`
-	// 以下为 Kepler 运行态字段，供控制台展示故障接管与归属
+	// Kepler runtime fields used by the console to display failover and ownership
 	ActiveWorkerId string `protobuf:"bytes,8,opt,name=active_worker_id,json=activeWorkerId,proto3" json:"active_worker_id,omitempty"`
 	LeaseEpoch     int64  `protobuf:"varint,9,opt,name=lease_epoch,json=leaseEpoch,proto3" json:"lease_epoch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
