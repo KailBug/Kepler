@@ -1,17 +1,17 @@
 name: two-step-tools
-description: "连续执行 2 次工具调用（python_exec -> http_proxy）后汇总输出最终回答"
+description: "Execute two consecutive tool calls (python_exec -> http_proxy) and summarize the final answer"
 model: mock-two-step-tools
 scope: turn
 on_exhausted: repeat_last
 chunk_size: 8
 steps:
-  - content: "第 1 步：先在沙箱中计算数值。"
+  - content: "Step 1: compute the value in the sandbox first."
     tool_calls:
       - id: call_two_step_1
         name: python_exec
         arguments:
           code: "print(2 + 3)"
-  - content: "第 2 步：根据计算结果调用凭证隔离代理。"
+  - content: "Step 2: call the credential-isolated proxy with the computed result."
     tool_calls:
       - id: call_two_step_2
         name: http_proxy
@@ -21,4 +21,4 @@ steps:
           path: /charge
           body:
             amount: 5
-  - content: "全部完成！计算结果={{tool[0]}}，代理返回={{tool[1]}}。"
+  - content: "All done! result={{tool[0]}}, proxy={{tool[1]}}."
