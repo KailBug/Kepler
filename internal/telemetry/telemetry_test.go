@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/metric"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -54,6 +57,40 @@ func TestTraceparentRoundTripAndExport(t *testing.T) {
 		t.Fatalf("child parent = %s, want root %s", spans[0].Parent.SpanID(), root.SpanContext().SpanID())
 	}
 	_ = sdktrace.AlwaysSample()
+}
+
+func TestMeterProviderManualReaderExport(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mod := NewModule(Options{
+		ServiceName:  "keplerd-metric-test",
+		MetricReader: reader,
+	})
+	if err := mod.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = mod.Stop(context.Background()) })
+
+	counter, err := Meter("kepler.test").Int64Counter("kepler.test.ops", metric.WithUnit("{op}"))
+	if err != nil {
+		t.Fatalf("Int64Counter: %v", err)
+	}
+	counter.Add(context.Background(), 3)
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	found := false
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "kepler.test.ops" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected kepler.test.ops metric in collected ResourceMetrics: %+v", rm)
+	}
 }
 
 func TestOTLPExportToJaeger(t *testing.T) {
