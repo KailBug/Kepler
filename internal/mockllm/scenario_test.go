@@ -78,8 +78,8 @@ func TestScenarioTwoStepToolCallsAndStatelessReplay(t *testing.T) {
 
 	// Step 0: user prompt -> 1st tool call (python_exec), selected via X-Mock-Scenario header.
 	step0Msgs := []map[string]any{
-		{"role": "system", "content": "你是 Kepler 助手。"},
-		{"role": "user", "content": "帮我计算并扣费"},
+		{"role": "system", "content": "You are the Kepler assistant."},
+		{"role": "user", "content": "Help me compute and charge"},
 	}
 	resp, c0 := postCompletion(t, ts.URL+"/v1/chat/completions", map[string]string{
 		mockllm.HeaderScenario: "two-step-tools",
@@ -137,7 +137,7 @@ func TestScenarioTwoStepToolCallsAndStatelessReplay(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || c2.Choices[0].FinishReason != "stop" || len(c2.Choices[0].Message.ToolCalls) != 0 {
 		t.Fatalf("step 2 unexpected: status=%d out=%+v", resp.StatusCode, c2)
 	}
-	wantFinal := `全部完成！计算结果=5，代理返回={"ok":true}。`
+	wantFinal := `All done! result=5, proxy={"ok":true}.`
 	if c2.Choices[0].Message.Content == nil || *c2.Choices[0].Message.Content != wantFinal {
 		t.Fatalf("step 2 final content = %v, want %q", c2.Choices[0].Message.Content, wantFinal)
 	}
