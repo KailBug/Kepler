@@ -267,7 +267,7 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 			DurationMs:     time.Since(start).Milliseconds(),
 			CreatedAtMs:    time.Now().UnixMilli(),
 		})
-		return CallResult{Content: "策略拦截：" + reason, IsError: true}, nil
+		return CallResult{Content: "policy denied: " + reason, IsError: true}, nil
 	}
 
 	// 1. Idempotency check & reservation
