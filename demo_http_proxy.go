@@ -1,14 +1,14 @@
 //go:build ignore
 
-// demo_http_proxy.go — Kepler MCP Gateway `http_proxy` 本地演示上游服务（纯 Demo 文件）
+// demo_http_proxy.go — Local demo upstream server for Kepler MCP Gateway `http_proxy` (demo only)
 //
-// 用途：
-//   配合 keplerd 的 KEPLER_PROXY_TARGETS 环境变量，本地零依赖体验：
-//     1. 网关层凭证自动注入（Agent 与沙箱永远接触不到明文密钥）
-//     2. 高危工具 HITL 人工审批（require_approval -> 控制台批准/拒绝）
-//     3. 返回体与审计日志自动脱敏（[REDACTED]）与幂等键透传（Idempotency-Key）
+// Purpose:
+//   Together with keplerd's KEPLER_PROXY_TARGETS env var, lets you try locally with zero dependencies:
+//     1. Gateway-side credential injection (Agent and sandbox never see plaintext secrets)
+//     2. HITL manual approval for sensitive tools (require_approval -> approve/reject in Console)
+//     3. Automatic response & audit log redaction ([REDACTED]) and Idempotency-Key forwarding
 //
-// 运行方式：
+// Usage:
 //   go run demo_http_proxy.go
 //   go run demo_http_proxy.go -addr 127.0.0.1:19090 -secret kepler-demo-secret-9527
 
@@ -70,7 +70,7 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"hitCount":       hit,
 			"idempotencyKey": idem,
-			// 故意回显 Authorization，用于直观验证 Kepler 网关会将明文替换为 [REDACTED]
+			// Intentionally echo Authorization to verify that Kepler Gateway redacts plaintext to [REDACTED]
 			"receivedAuth": r.Header.Get("Authorization"),
 			"orders": []map[string]any{
 				{"id": "ord-1001", "item": "Kepler Sandbox Quota", "amount": 99.0, "currency": "CNY", "status": "unpaid"},
@@ -118,17 +118,17 @@ func main() {
 	}
 
 	fmt.Println("========================================================================")
-	fmt.Printf("Kepler http_proxy 本地 Demo 上游服务已启动：http://%s\n", *addr)
-	fmt.Println("可用接口：GET /healthz | GET /v1/orders | POST /v1/charge")
+	fmt.Printf("Kepler http_proxy local demo upstream server started: http://%s\n", *addr)
+	fmt.Println("Available endpoints: GET /healthz | GET /v1/orders | POST /v1/charge")
 	fmt.Println("------------------------------------------------------------------------")
-	fmt.Println("1) 启动 keplerd 前设置环境变量（PowerShell）：")
+	fmt.Println("1) Set the environment variable before starting keplerd (PowerShell):")
 	fmt.Printf("   $env:KEPLER_PROXY_TARGETS = '%s'\n", string(targetsJSON))
-	fmt.Println("   （Bash / Linux）：")
+	fmt.Println("   (Bash / Linux):")
 	fmt.Printf("   export KEPLER_PROXY_TARGETS='%s'\n", string(targetsJSON))
 	fmt.Println("------------------------------------------------------------------------")
-	fmt.Println("2) 在 Kepler Console (http://127.0.0.1:8080) 发送测试提示词：")
-	fmt.Printf("   请调用 http_proxy 工具查询 %s 的 /v1/orders 订单列表，并汇总未支付订单。\n", *targetName)
-	fmt.Println("   （会触发 HITL 审批卡片；点「批准继续」后，可在输出与 Gateway & Audit 看到 [REDACTED] 脱敏效果）")
+	fmt.Println("2) Send a test prompt in Kepler Console (http://127.0.0.1:8080):")
+	fmt.Printf("   Please call the http_proxy tool to query /v1/orders on %s and summarize unpaid orders.\n", *targetName)
+	fmt.Println("   (Triggers the HITL approval card; after clicking 'Approve & Continue', check output and Gateway & Audit for [REDACTED])")
 	fmt.Println("========================================================================")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
