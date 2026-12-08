@@ -17,19 +17,26 @@ import (
 
 // Server is the HTTP/Connect-RPC transport module for keplerd.
 type Server struct {
-	addr        string
-	moduleNames func() []string
-	jaegerUIURL string
-	logger      *slog.Logger
-	mux         *http.ServeMux
-	connect     *connect.Server
-	mountOnce   sync.Once
-	httpServer  *http.Server
-	listener    net.Listener
+	addr             string
+	moduleNames      func() []string
+	sandboxPoolStats func() any
+	jaegerUIURL      string
+	logger           *slog.Logger
+	mux              *http.ServeMux
+	connect          *connect.Server
+	mountOnce        sync.Once
+	httpServer       *http.Server
+	listener         net.Listener
 }
 
 func (s *Server) SetJaegerUIURL(url string) {
 	s.jaegerUIURL = url
+}
+
+// SetSandboxPoolStatsProvider attaches a live Warm Pool stats callback rendered under
+// "sandboxPool" in GET /api/v1/status when non-nil.
+func (s *Server) SetSandboxPoolStatsProvider(fn func() any) {
+	s.sandboxPoolStats = fn
 }
 
 func NewServer(addr string, moduleNames func() []string, logger *slog.Logger) *Server {
@@ -116,6 +123,11 @@ func (s *Server) registerBaseRoutes() {
 		}
 		if s.jaegerUIURL != "" {
 			payload["jaegerUiUrl"] = s.jaegerUIURL
+		}
+		if s.sandboxPoolStats != nil {
+			if stats := s.sandboxPoolStats(); stats != nil {
+				payload["sandboxPool"] = stats
+			}
 		}
 		writeJSON(w, http.StatusOK, payload)
 	})
