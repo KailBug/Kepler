@@ -1,32 +1,32 @@
 # Kepler
 
-面向生产环境的 **AI Agent 执行与治理基础设施**（Golang 底座 `Kepler` + TypeScript 认知内核 `Kepler-Harness`）。
+Production-oriented **AI Agent Execution & Governance Infrastructure** (Go foundation `Kepler` + TypeScript cognitive kernel `Kepler-Harness`).
 
-Kepler 将 AI Agent 运行拆分为两个边界清晰的平面：
+Kepler splits AI Agent execution into two cleanly separated planes:
 
-- **基础设施控制与执行底座（本仓库 `Kepler`，Go 模块化单体 `keplerd`）**：负责 Durable Runtime 持久化状态机（PostgreSQL Event Sourcing + Lease / Epoch Fencing）、安全 MCP Gateway（工具幂等防重入、凭证隔离代理、自动脱敏、声明式 YAML 策略与全量审计）、强隔离代码执行沙箱（Docker / gVisor `runsc`）、全链路 OpenTelemetry 追踪（Jaeger），以及单端口托管的控制面 Console UI。
-- **无状态认知运行节点（配套仓库 `Kepler-Harness`，TypeScript / Cordis）**：负责 LLM 编排与 Agent Loop 执行。通过外围插件（`@kepler/worker`、`@kepler/session-remote`、`@kepler/tools-mcp`、`@kepler/telemetry-otel`）以 Connect-RPC 与 Streamable HTTP MCP 接入 `keplerd`，**不侵入 Agent 内核**，支持任意节点 `kill -9` 后秒级无损接管。
+- **Infrastructure Control & Execution Foundation (this repo `Kepler`, Go modular monolith `keplerd`)**: Provides the Durable Runtime persistent state machine (PostgreSQL Event Sourcing + Lease / Epoch Fencing), secure MCP Gateway (tool idempotency against duplicate execution, credential-isolated HTTP proxy, automatic secret redaction, declarative YAML policies, and full audit logging), strongly isolated code execution sandbox (Docker / gVisor `runsc`), end-to-end OpenTelemetry tracing (Jaeger), and a single-port hosted Control Plane Console UI.
+- **Stateless Cognitive Runtime Nodes (companion repo `Kepler-Harness`, TypeScript / Cordis)**: Handles LLM orchestration and Agent Loop execution. Connects to `keplerd` via peripheral plugins (`@kepler/worker`, `@kepler/session-remote`, `@kepler/tools-mcp`, `@kepler/telemetry-otel`) over Connect-RPC and Streamable HTTP MCP **without intruding on the Agent kernel**, supporting lossless second-level failover after `kill -9` on any node.
 
 ---
 
-## 核心架构（Month-1）
+## Core Architecture (Month-1)
 
 ```mermaid
 flowchart LR
     UI["Kepler Console (web/dist)\nSessions / Workers / Gateway & Audit"]
-    subgraph keplerd["keplerd (Go 模块化单体 :8080)"]
+    subgraph keplerd["keplerd (Go Modular Monolith :8080)"]
         API["REST + SSE + Static SPA"]
         RT["Durable Runtime\n(Connect-RPC + Lease/Epoch)"]
         GW["MCP Gateway (/mcp)\nPolicy / Idempotency / CredProxy / Audit"]
         TEL["OpenTelemetry (W3C traceparent)"]
     end
     PG[("PostgreSQL 16\nsessions / events / tasks / workers\ntool_idempotency / tool_audit_logs")]
-    SB["Docker / gVisor (runsc)\n断网 · 只读根 FS · 降权 · 资源限额"]
+    SB["Docker / gVisor (runsc)\nNo Net · Read-Only Root FS · Drop Caps · Limits"]
     JG["Jaeger UI (:16686)\nOTLP HTTP (:4318)"]
-    W1["Harness Worker A (TS)\n无状态 · 可随时 SIGKILL"]
-    W2["Harness Worker B (TS)\n热备接管 · Epoch+1"]
+    W1["Harness Worker A (TS)\nStateless · Killable via SIGKILL"]
+    W2["Harness Worker B (TS)\nHot Standby Failover · Epoch+1"]
 
-    UI <-->|"HTTP / SSE (seq 断线续传)"| API
+    UI <-->|"HTTP / SSE (seq resume)"| API
     API --> RT
     RT <--> PG
     GW <--> PG
@@ -36,95 +36,95 @@ flowchart LR
     TEL & W1 & W2 -.->|"OTLP HTTP"| JG
 ```
 
-### Month-1 已交付能力
+### Month-1 Delivered Capabilities
 
-| 维度 | 核心能力 |
+| Area | Core Capabilities |
 | :--- | :--- |
-| **Durable Runtime** | PostgreSQL Event Sourcing、Write-Ahead 事件先落盘、单调递增 `lease_epoch` 栅栏防僵尸 Worker 脑裂、自适应租约续期（`ttl / 3`）、真实多进程 `SIGKILL` 接管恢复 |
-| **MCP Gateway & 安全治理** | 官方 MCP Streamable HTTP（`/mcp`）、`python_exec` 沙箱工具、`http_proxy` 凭证隔离代理（SSRF 防护 + 自动 `[REDACTED]` 脱敏）、跨崩溃工具幂等缓存（Dual-Write Gap 零重复副作用）、声明式 YAML 策略（`allow / require_approval / deny`）、全量工具审计 |
-| **强隔离沙箱** | 基于 Docker + gVisor `runsc` 用户态内核，强制 `--network=none`、`--read-only`、`--cap-drop=ALL`、`no-new-privileges`、CPU/内存/PID 限额与容器自动清理 |
-| **端到端可观测性** | W3C `traceparent` 跨 HTTP → PostgreSQL Task → Connect-RPC → TS Worker（`gen_ai.chat` / `gen_ai.execute_tool`）→ MCP `_meta` → Go Gateway → Sandbox Exec，单一 `trace_id` 汇聚 Jaeger 火焰图 |
-| **控制面 Console** | 独立 React + Vite 应用（`web/`），由 `keplerd` 自动托管在根路径 `/`，提供 **Sessions（实时对话 + HITL 审批 + Trace 直达 + PG 事件流）**、**Workers（online/stale 状态）**、**Gateway & Audit** 三大视图 |
+| **Durable Runtime** | PostgreSQL Event Sourcing, write-ahead event persistence, monotonically increasing `lease_epoch` fencing against zombie Worker split-brain, adaptive lease renewal (`ttl / 3`), real multi-process `SIGKILL` failover recovery |
+| **MCP Gateway & Governance** | Official MCP Streamable HTTP (`/mcp`), `python_exec` sandbox tool, `http_proxy` credential-isolated proxy (SSRF protection + automatic `[REDACTED]` scrubbing), cross-crash tool idempotency cache (zero duplicate side effects across dual-write gap), declarative YAML policy (`allow / require_approval / deny`), full tool audit logs |
+| **Strongly Isolated Sandbox** | Powered by Docker + gVisor `runsc` user-space kernel, enforcing `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, CPU/memory/PID limits, and automatic container cleanup |
+| **End-to-End Observability** | W3C `traceparent` propagated across HTTP -> PostgreSQL Task -> Connect-RPC -> TS Worker (`gen_ai.chat` / `gen_ai.execute_tool`) -> MCP `_meta` -> Go Gateway -> Sandbox Exec, unified under a single `trace_id` in Jaeger |
+| **Control Plane Console** | Standalone React + Vite app (`web/`), auto-hosted by `keplerd` at `/`, featuring **Sessions (live chat + HITL approvals + direct Trace link + PG event stream)**, **Workers (online/stale status)**, and **Gateway & Audit** views |
 
 ---
 
-## 目录结构
+## Directory Layout
 
 ```text
 Kepler/
-├── cmd/keplerd/              # keplerd 主入口与模块化装配（telemetry / runtime / gateway / api）
-├── proto/kepler/v1/          # Protobuf 单一事实源（events.proto / runtime.proto）
-├── gen/go/kepler/v1/         # buf 生成的 Go Connect-RPC 桩代码
-├── migrations/               # PostgreSQL 自动迁移脚本（001_init / 002_gateway / 003_trace）
+├── cmd/keplerd/              # keplerd entrypoint and modular wiring (telemetry / runtime / gateway / api)
+├── proto/kepler/v1/          # Protobuf single source of truth (events.proto / runtime.proto)
+├── gen/go/kepler/v1/         # buf-generated Go Connect-RPC stubs
+├── migrations/               # PostgreSQL auto-migrations (001_init / 002_gateway / 003_trace)
 ├── internal/
-│   ├── api/                  # REST + SSE 事件流、静态控制台托管、HTTP trace 提取
-│   ├── config/               # 环境变量配置加载
-│   ├── controlplane/         # 声明式 YAML/JSON 工具治理策略引擎
-│   ├── gateway/              # MCP Streamable HTTP 网关、幂等、审计、python_exec 与 http_proxy
-│   ├── module/               # 轻量模块生命周期注册表
-│   ├── runtime/              # Durable Runtime 状态机（memory / postgres 实现 + 共用测试套）
-│   ├── sandbox/              # SandboxProvider 接口与 Docker / gVisor runsc 实现
-│   └── telemetry/            # Go OpenTelemetry SDK + W3C traceparent 传播
-├── web/                      # Kepler Control Plane 前端（React + Vite + TypeScript）
+│   ├── api/                  # REST + SSE event streams, static console hosting, HTTP trace extraction
+│   ├── config/               # Environment variable configuration loader
+│   ├── controlplane/         # Declarative YAML/JSON tool governance policy engine
+│   ├── gateway/              # MCP Streamable HTTP gateway, idempotency, audit, python_exec & http_proxy
+│   ├── module/               # Lightweight module lifecycle registry
+│   ├── runtime/              # Durable Runtime state machine (memory / postgres + shared contract suite)
+│   ├── sandbox/              # SandboxProvider interface and Docker / gVisor runsc implementation
+│   └── telemetry/            # Go OpenTelemetry SDK + W3C traceparent propagation
+├── web/                      # Kepler Control Plane frontend (React + Vite + TypeScript)
 ├── docs/
-│   ├── ARCHITECTURE.md       # 系统总体架构、核心模块拆解与 ADR 决策
-│   └── ROADMAP.md            # 分阶段开发路线图与已落地状态清单
+│   ├── ARCHITECTURE.md       # System architecture, module breakdown, and ADRs
+│   └── ROADMAP.md            # Phased roadmap and implementation status
 ├── deploy/
-│   ├── compose.yaml          # 本地 PostgreSQL 16 + Jaeger（+ 可选 Redis）编排
-│   └── policy.example.yaml   # 声明式工具策略示例
-├── demo_http_proxy.go        # http_proxy 本地演示上游服务（体验凭证注入、HITL 审批与脱敏）
-└── .env.example              # 完整环境变量参考模板
+│   ├── compose.yaml          # Local PostgreSQL 16 + Jaeger (+ optional Redis) compose stack
+│   └── policy.example.yaml   # Example declarative tool policy
+├── demo_http_proxy.go        # Local demo upstream server for http_proxy (credential injection, HITL, redaction)
+└── .env.example              # Full environment variable reference template
 ```
 
-配套认知运行节点位于同级目录 `../Kepler-Harness`（`apps/worker` 为托管模式入口，`packages/{worker,session-remote,tools-mcp,telemetry-otel}` 为外围接入插件）。
+The companion cognitive runtime node lives in the sibling directory `../Kepler-Harness` (`apps/worker` is the managed worker entrypoint; `packages/{worker,session-remote,tools-mcp,telemetry-otel}` are peripheral integration plugins).
 
 ---
 
-## 环境前提
+## Prerequisites
 
-- **Go** `1.22+`（本机验证版本 `1.27`）
-- **Node.js** `24+`（用于 `Kepler-Harness` 原生 TypeScript 运行与 `web/` 前端构建）
-- **Docker** + **gVisor (`runsc`)**（用于生产级沙箱隔离；无 `runsc` 时可临时切回 `KEPLER_SANDBOX_RUNTIME=runc`）
-  - 提前拉取基础镜像：`docker pull python:3.12-alpine`
-  - Windows 用户推荐使用 WSL2 内原生 Docker + `runsc`，并通过 `KEPLER_DOCKER_CMD="wsl -e docker"` 由 Windows 侧 `keplerd.exe` 直接驱动
+- **Go** `1.22+` (verified on `1.27`)
+- **Node.js** `24+` (for native TypeScript execution in `Kepler-Harness` and building `web/`)
+- **Docker** + **gVisor (`runsc`)** (for production-grade sandbox isolation; if `runsc` is unavailable, fall back to `KEPLER_SANDBOX_RUNTIME=runc`)
+  - Pre-pull the base image: `docker pull python:3.12-alpine`
+  - On Windows, WSL2 native Docker + `runsc` is recommended, driven from Windows `keplerd.exe` via `KEPLER_DOCKER_CMD="wsl -e docker"`
 
 ---
 
-## 快速启动
+## Quick Start
 
-### 1. 启动 PostgreSQL 16 与 Jaeger
+### 1. Start PostgreSQL 16 & Jaeger
 
-Windows（WSL2 Docker）：
+Windows (WSL2 Docker):
 
 ```powershell
 wsl -e docker compose -f /mnt/d/Kepler/deploy/compose.yaml --profile core --profile observability up -d
 ```
 
-Linux / macOS：
+Linux / macOS:
 
 ```bash
 docker compose -f deploy/compose.yaml --profile core --profile observability up -d
 ```
 
-启动后服务端口：
-- PostgreSQL：`127.0.0.1:5432`（`kepler / kepler_dev_password / kepler`）
-- Jaeger UI：`http://127.0.0.1:16686`
-- Jaeger OTLP HTTP：`http://127.0.0.1:4318`
+Service endpoints once started:
+- PostgreSQL: `127.0.0.1:5432` (`kepler / kepler_dev_password / kepler`)
+- Jaeger UI: `http://127.0.0.1:16686`
+- Jaeger OTLP HTTP: `http://127.0.0.1:4318`
 
-### 2. 构建控制面前端与 `keplerd`
+### 2. Build Control Plane Frontend & `keplerd`
 
 ```powershell
-# 构建 Kepler Console 前端产物到 web/dist
+# Build Kepler Console frontend assets into web/dist
 npm --prefix web install
 npm --prefix web run build
 
-# 编译 keplerd 二进制
-go build -o bin\keplerd.exe .\cmd\keplerd   # Linux/macOS 使用 -o bin/keplerd
+# Build keplerd binary
+go build -o bin\keplerd.exe .\cmd\keplerd   # Use -o bin/keplerd on Linux/macOS
 ```
 
-### 3. 启动 `keplerd`（自动托管 Console UI）
+### 3. Start `keplerd` (Auto-Hosts Console UI)
 
-PowerShell（Windows + WSL2 gVisor）：
+PowerShell (Windows + WSL2 gVisor):
 
 ```powershell
 $env:KEPLER_HTTP_ADDR       = "127.0.0.1:8080"
@@ -139,7 +139,7 @@ $env:KEPLER_LEASE_TTL       = "10s"
 .\bin\keplerd.exe
 ```
 
-Linux / macOS：
+Linux / macOS:
 
 ```bash
 KEPLER_HTTP_ADDR=127.0.0.1:8080 \
@@ -152,86 +152,86 @@ KEPLER_LEASE_TTL=10s \
 ./bin/keplerd
 ```
 
-启动完成后打开浏览器访问：
-- **Kepler Control Plane**：`http://127.0.0.1:8080`
-- **Jaeger Tracing UI**：`http://127.0.0.1:16686`
+Once running, open in your browser:
+- **Kepler Control Plane**: `http://127.0.0.1:8080`
+- **Jaeger Tracing UI**: `http://127.0.0.1:16686`
 
-> 开发态热更新调试前端时，也可单独执行 `npm --prefix web run dev`（端口 `5174`，Vite 自动代理 `/api`、`/mcp`、`/healthz` 到 `127.0.0.1:8080`）。
+> For hot-reloading frontend development, you can also run `npm --prefix web run dev` (port `5174`; Vite automatically proxies `/api`, `/mcp`, and `/healthz` to `127.0.0.1:8080`).
 
-### 4. 启动 1～N 个无状态 Harness Worker
+### 4. Start 1 to N Stateless Harness Workers
 
-在 `../Kepler-Harness` 目录打开 1 个或多个终端（演示故障转移建议开 2 个，分别设置不同的 `KEPLER_WORKER_ID`）：
+Open one or more terminals in `../Kepler-Harness` (open 2 with distinct `KEPLER_WORKER_ID` values to demonstrate failover):
 
 ```powershell
-# 终端 1（Worker A）
+# Terminal 1 (Worker A)
 $env:KEPLER_URL           = "http://127.0.0.1:8080"
 $env:KEPLER_WORKER_ID     = "worker-a"
 $env:KEPLER_OTLP_ENDPOINT = "http://127.0.0.1:4318"
-$env:DEEPSEEK_API_KEY     = "<你的 API Key>"
+$env:DEEPSEEK_API_KEY     = "<your API Key>"
 npm --prefix ..\Kepler-Harness run start:worker
 
-# 终端 2（Worker B，热备接管节点）
+# Terminal 2 (Worker B, hot-standby failover node)
 $env:KEPLER_URL           = "http://127.0.0.1:8080"
 $env:KEPLER_WORKER_ID     = "worker-b"
 $env:KEPLER_OTLP_ENDPOINT = "http://127.0.0.1:4318"
-$env:DEEPSEEK_API_KEY     = "<你的 API Key>"
+$env:DEEPSEEK_API_KEY     = "<your API Key>"
 npm --prefix ..\Kepler-Harness run start:worker
 ```
 
 ---
 
-## 环境变量参考
+## Environment Variables Reference
 
-### `keplerd`（见 [.env.example](.env.example)）
+### `keplerd` (see [.env.example](.env.example))
 
-| 变量名 | 默认值 | 说明 |
+| Variable | Default | Description |
 | :--- | :--- | :--- |
-| `KEPLER_HTTP_ADDR` | `127.0.0.1:8080` | HTTP / Connect-RPC / MCP / Console 监听地址 |
-| `KEPLER_STORE` | `postgres` | 存储后端：`postgres` 或 `memory` |
-| `KEPLER_DATABASE_URL` | `postgres://kepler:kepler_dev_password@127.0.0.1:5432/kepler?sslmode=disable` | PostgreSQL 连接串 |
-| `KEPLER_LEASE_TTL` | `30s` | Worker 任务租约超时时长（支持 `2s` / `10s` / `30s`） |
-| `KEPLER_DOCKER_CMD` | `docker` | Docker CLI 前缀（Windows 调 WSL2 时填 `wsl -e docker`） |
-| `KEPLER_SANDBOX_RUNTIME` | `runc` | OCI 运行时（推荐生产/演示使用 `runsc` gVisor） |
-| `KEPLER_SANDBOX_IMAGE` | `python:3.12-alpine` | `python_exec` 沙箱镜像 |
-| `KEPLER_POLICY_FILE` | *(空)* | YAML/JSON 工具治理策略文件路径（参考 `deploy/policy.example.yaml`） |
-| `KEPLER_PROXY_TARGETS` | *(空)* | 凭证代理目标 JSON 数组（注入 `Authorization` 并自动对输出与审计脱敏） |
-| `KEPLER_OTLP_ENDPOINT` | *(空)* | OTLP HTTP 上报地址（如 `http://127.0.0.1:4318`；留空仅本地生成 traceparent） |
-| `KEPLER_JAEGER_UI_URL` | `http://127.0.0.1:16686` | Console 顶部及 Session Trace 按钮跳转地址 |
-| `KEPLER_WEB_DIST` | `web/dist` | Console 静态文件构建目录 |
+| `KEPLER_HTTP_ADDR` | `127.0.0.1:8080` | Listen address for HTTP / Connect-RPC / MCP / Console |
+| `KEPLER_STORE` | `postgres` | Storage backend: `postgres` or `memory` |
+| `KEPLER_DATABASE_URL` | `postgres://kepler:kepler_dev_password@127.0.0.1:5432/kepler?sslmode=disable` | PostgreSQL connection string |
+| `KEPLER_LEASE_TTL` | `30s` | Worker task lease timeout (e.g. `2s` / `10s` / `30s`) |
+| `KEPLER_DOCKER_CMD` | `docker` | Docker CLI prefix (set `wsl -e docker` when invoking WSL2 from Windows) |
+| `KEPLER_SANDBOX_RUNTIME` | `runc` | OCI runtime (`runsc` gVisor recommended for production/demo) |
+| `KEPLER_SANDBOX_IMAGE` | `python:3.12-alpine` | Sandbox image for `python_exec` |
+| `KEPLER_POLICY_FILE` | *(empty)* | Path to YAML/JSON tool governance policy file (see `deploy/policy.example.yaml`) |
+| `KEPLER_PROXY_TARGETS` | *(empty)* | JSON array of credential proxy targets (injects `Authorization` and auto-redacts outputs & audits) |
+| `KEPLER_OTLP_ENDPOINT` | *(empty)* | OTLP HTTP export endpoint (e.g. `http://127.0.0.1:4318`; generates local traceparent only if empty) |
+| `KEPLER_JAEGER_UI_URL` | `http://127.0.0.1:16686` | Base URL for Console header and Session Trace deep links |
+| `KEPLER_WEB_DIST` | `web/dist` | Static build directory for Console UI |
 
-### `Kepler-Harness` Worker（`apps/worker/src/main.ts`）
+### `Kepler-Harness` Worker (`apps/worker/src/main.ts`)
 
-| 变量名 | 默认值 | 说明 |
+| Variable | Default | Description |
 | :--- | :--- | :--- |
-| `KEPLER_URL` | `http://127.0.0.1:8080` | 目标 `keplerd` 地址 |
-| `KEPLER_WORKER_ID` | 自动生成 | Worker 唯一标识 |
-| `KEPLER_CAPABILITIES` | `default` | 逗号分隔的能力标签 |
-| `KEPLER_MCP_ENABLED` | `true` | 是否自动挂载 `@kepler/tools-mcp` 发现并注册网关工具 |
-| `KEPLER_MCP_URL` | `${KEPLER_URL}/mcp` | MCP Streamable HTTP 端点 |
-| `KEPLER_OTLP_ENDPOINT` | *(空)* | OTLP HTTP 导出地址（与 `keplerd` 指向同一 Jaeger 即汇入同一火焰图） |
-| `DEEPSEEK_API_KEY` | *(必填)* | DeepSeek 模型密钥（另支持 `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL`） |
+| `KEPLER_URL` | `http://127.0.0.1:8080` | Target `keplerd` URL |
+| `KEPLER_WORKER_ID` | Auto-generated | Unique Worker identifier |
+| `KEPLER_CAPABILITIES` | `default` | Comma-separated capability tags |
+| `KEPLER_MCP_ENABLED` | `true` | Auto-mount `@kepler/tools-mcp` to discover and register gateway tools |
+| `KEPLER_MCP_URL` | `${KEPLER_URL}/mcp` | MCP Streamable HTTP endpoint |
+| `KEPLER_OTLP_ENDPOINT` | *(empty)* | OTLP HTTP export endpoint (point to the same Jaeger as `keplerd` for unified flame graphs) |
+| `DEEPSEEK_API_KEY` | *(required)* | DeepSeek model API key (also supports `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL`) |
 
 ---
 
-## Month-1 现场演示剧本（5 分钟完整走查）
+## Month-1 Live Demo Playbook (5-Minute Walkthrough)
 
-1. **查看在线集群与治理策略**：打开 `http://127.0.0.1:8080`，确认 **Workers** 页签中 `worker-a`、`worker-b` 均为 `online`，**Gateway & Audit** 页签展示 `python_exec (allow)` 与 `http_proxy (require_approval)`。
-2. **gVisor 沙箱隔离执行**：在 **Sessions** 新建会话，要求 Agent 用 Python 计算数据并尝试访问外网或写 `/etc`；观察 `python_exec` 正常产出计算结果，同时断网与只读根文件系统拦截生效。
-3. **高危工具 HITL 审批与凭证脱敏**：另开终端运行 `go run demo_http_proxy.go` 启动本地模拟上游服务，并按其打印的 `KEPLER_PROXY_TARGETS` 环境变量启动 `keplerd`；在 Console 发送其提示的查询/扣费指令，触发 `http_proxy` 后会话自动挂起为 `waiting_approval`，点击 **批准继续**，随后在回复与 **Gateway & Audit** 中确认真实密钥仅在网关注入、输出与审计均已自动替换为 `[REDACTED]`。
-4. **真多 Worker `kill -9` 宕机接管**：调短 `KEPLER_LEASE_TTL=5s` 后执行长任务，在 `worker-a` 执行途中强杀其进程；观察 **Workers** 视图中 `worker-a` 转为 `stale`，**Sessions** 顶部 `epoch` 从 `1` 升至 `2` 且 `activeWorkerId` 切换为 `worker-b`，任务无损续跑完成且已执行工具命中 PG 幂等缓存（零重复副作用）。
-5. **跨语言全链路追踪火焰图**：点击 Session 顶部 `Trace <id> ↗` 直达 Jaeger，查看单条 `trace_id` 下串联 `keplerd`（HTTP / Task / MCP Gateway / Sandbox）与 `kepler-harness-worker`（`gen_ai.chat` / `gen_ai.execute_tool`）的完整父子 Span。
+1. **Inspect Cluster & Governance Policy**: Open `http://127.0.0.1:8080`, verify `worker-a` and `worker-b` are `online` in the **Workers** tab, and confirm `python_exec (allow)` and `http_proxy (require_approval)` appear under **Gateway & Audit**.
+2. **gVisor Sandbox Execution**: Create a new session in **Sessions** and ask the Agent to run Python calculations and attempt outbound network access or writing to `/etc`; observe `python_exec` producing the expected calculation while network isolation and the read-only root filesystem block escape attempts.
+3. **HITL Approval & Credential Redaction**: Start the local mock upstream in another terminal via `go run demo_http_proxy.go`, and start `keplerd` with the printed `KEPLER_PROXY_TARGETS` env var. Send the suggested query/charge prompt in Console; once `http_proxy` triggers, the session suspends in `waiting_approval`. Click **Approve & Continue**, then verify in the reply and **Gateway & Audit** that the real secret was injected only at the gateway and scrubbed to `[REDACTED]` in outputs and audit logs.
+4. **Multi-Worker `kill -9` Failover**: Lower `KEPLER_LEASE_TTL=5s`, launch a long task, and forcefully kill `worker-a` mid-execution. Watch `worker-a` turn `stale` in **Workers**, while the session header `epoch` bumps from `1` to `2` and `activeWorkerId` switches to `worker-b`. The task resumes seamlessly to completion, and already-executed tools hit the PG idempotency cache with zero duplicate side effects.
+5. **Cross-Language Distributed Trace**: Click `Trace <id> ↗` in the session header to jump to Jaeger and inspect the single `trace_id` linking `keplerd` (HTTP / Task / MCP Gateway / Sandbox) and `kepler-harness-worker` (`gen_ai.chat` / `gen_ai.execute_tool`) spans.
 
 ---
 
-## 自动化测试与端到端验收矩阵
+## Automated Tests & E2E Verification Matrix
 
-### 1. Go 单元测试与真实底座集成测试
+### 1. Go Unit Tests & Real Infrastructure Integration Tests
 
 ```powershell
-# 纯单元测试（无需外部依赖）
+# Pure unit tests (no external dependencies)
 go test ./...
 
-# 全量真实集成测试（PostgreSQL 16 + gVisor runsc + Jaeger OTLP）
+# Full integration suite (PostgreSQL 16 + gVisor runsc + Jaeger OTLP)
 $env:KEPLER_TEST_DATABASE_URL    = "postgres://kepler:kepler_dev_password@127.0.0.1:5432/kepler?sslmode=disable"
 $env:KEPLER_TEST_DOCKER_CMD      = "wsl -e docker"
 $env:KEPLER_TEST_SANDBOX_RUNTIME = "runsc"
@@ -239,21 +239,21 @@ $env:KEPLER_TEST_OTLP_ENDPOINT   = "http://127.0.0.1:4318"
 go test -count=1 ./...
 ```
 
-### 2. 跨仓库端到端验收（`../Kepler-Harness`）
+### 2. Cross-Repo End-to-End Verification (`../Kepler-Harness`)
 
-确保 PostgreSQL + Jaeger 已启动且已编译 `bin/keplerd.exe`：
+Ensure PostgreSQL + Jaeger are running and `bin/keplerd.exe` is built:
 
 ```powershell
-# 1) Harness 内核与所有插件单元测试（11 suites）
+# 1) Harness kernel and plugin unit tests (11 suites)
 npm --prefix ..\Kepler-Harness run test
 
-# 2) W2 跨语言 Durable Runtime E2E（PG + keplerd + TS Worker + SSE 续传 + HITL + 僵尸 Epoch 拒绝）
+# 2) W2 cross-language Durable Runtime E2E (PG + keplerd + TS Worker + SSE resume + HITL + stale epoch rejection)
 npm --prefix ..\Kepler-Harness run test:e2e
 
-# 3) W3+W4 安全与追踪 E2E（gVisor runsc 沙箱逃逸拦截 + 凭证代理脱敏 + 审计 + 幂等 + Jaeger 跨语言 Trace）
+# 3) W3+W4 security & tracing E2E (gVisor runsc escape blocking + cred proxy redaction + audit + idempotency + Jaeger trace)
 $env:KEPLER_OTLP_ENDPOINT = "http://127.0.0.1:4318"
 npm --prefix ..\Kepler-Harness run test:e2e:w3
 
-# 4) W4 真实多进程 Worker SIGKILL 宕机接管与 Dual-Write-Gap 零重复扣费 E2E
+# 4) W4 real multi-process Worker SIGKILL failover & Dual-Write-Gap zero-duplicate-charge E2E
 npm --prefix ..\Kepler-Harness run test:e2e:failover
 ```
