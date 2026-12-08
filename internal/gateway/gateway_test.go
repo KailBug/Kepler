@@ -51,7 +51,7 @@ func TestMCPStreamableHTTPIdempotencyAndAudit(t *testing.T) {
 	if err := gw.Register(gateway.Tool{
 		Metadata: gateway.ToolMetadata{
 			Name:            "charge_credit",
-			Description:     "模拟有副作用的扣费工具",
+			Description:     "Simulated billing tool with side effects",
 			InputSchema:     json.RawMessage(`{"type":"object","properties":{"amount":{"type":"number"}},"required":["amount"]}`),
 			RequireApproval: true,
 		},
@@ -224,7 +224,7 @@ func TestGatewayIdempotencyTakeoverFencingAndReaper(t *testing.T) {
 		t.Fatalf("BeginIdempotency(epoch=1): acquired=%v err=%v", acquired, err)
 	}
 
-	// While lock has NOT expired ("正在执行"), even epoch=2 must get ErrIdempotencyInProgress.
+	// While lock has NOT expired (actively executing), even epoch=2 must get ErrIdempotencyInProgress.
 	now = now.Add(10 * time.Second)
 	if _, err := gw.CallTool(ctx, "side_effect_op", gateway.CallContext{
 		IdempotencyKey: "sess-x:call-1",
@@ -233,7 +233,7 @@ func TestGatewayIdempotencyTakeoverFencingAndReaper(t *testing.T) {
 		t.Fatalf("expected ErrIdempotencyInProgress before lock expiry, got %v", err)
 	}
 
-	// Advance past lock TTL -> lock is now hanging ("悬挂").
+	// Advance past lock TTL -> lock is now hanging.
 	now = now.Add(25 * time.Second)
 
 	// Stale/same epoch=1 cannot re-acquire an epoched hanging lock.
@@ -373,7 +373,7 @@ func TestGatewayActiveExecutionRenewsLockAgainstPrematureExpiry(t *testing.T) {
 	}()
 
 	<-halfway
-	// Even past the initial 60ms TTL, the handler is actively executing ("正在执行"),
+	// Even past the initial 60ms TTL, the handler is actively executing,
 	// so Reaper must reap 0 records and epoch=2 must still receive ErrIdempotencyInProgress!
 	reaped, err := gw.ReapExpiredIdempotency(context.Background())
 	if err != nil || reaped != 0 {
