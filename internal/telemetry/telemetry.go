@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -10,8 +11,11 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
@@ -19,19 +23,23 @@ import (
 
 const defaultServiceName = "keplerd"
 
-// Options configures OpenTelemetry tracing for keplerd.
+// Options configures OpenTelemetry tracing and metrics for keplerd.
 type Options struct {
-	ServiceName  string
-	OTLPEndpoint string // e.g. "http://127.0.0.1:4318"; empty disables network export while keeping trace_id generation
-	SpanExporter sdktrace.SpanExporter
-	Logger       *slog.Logger
+	ServiceName         string
+	OTLPEndpoint        string // e.g. "http://127.0.0.1:4318"; empty disables network trace export while keeping trace_id generation
+	OTLPMetricsEndpoint string // optional OTLP HTTP metrics endpoint (e.g. OTel Collector); empty keeps local MeterProvider only
+	SpanExporter        sdktrace.SpanExporter
+	MetricReader        sdkmetric.Reader
+	MetricExporter      sdkmetric.Exporter
+	Logger              *slog.Logger
 }
 
-// Module manages the global OpenTelemetry TracerProvider lifecycle (implements module.Module).
+// Module manages the global OpenTelemetry TracerProvider and MeterProvider lifecycle (implements module.Module).
 type Module struct {
 	opts   Options
 	logger *slog.Logger
 	tp     *sdktrace.TracerProvider
+	mp     *sdkmetric.MeterProvider
 }
 
 func NewModule(opts Options) *Module {
@@ -82,6 +90,25 @@ func (m *Module) Start(ctx context.Context) error {
 		propagation.Baggage{},
 	))
 
+	mpOpts := []sdkmetric.Option{
+		sdkmetric.WithResource(res),
+	}
+	switch {
+	case m.opts.MetricReader != nil:
+		mpOpts = append(mpOpts, sdkmetric.WithReader(m.opts.MetricReader))
+	case m.opts.MetricExporter != nil:
+		mpOpts = append(mpOpts, sdkmetric.WithReader(sdkmetric.NewPeriodicReader(m.opts.MetricExporter)))
+	case strings.TrimSpace(m.opts.OTLPMetricsEndpoint) != "":
+		mexp, err := newOTLPMetricHTTPExporter(ctx, m.opts.OTLPMetricsEndpoint)
+		if err != nil {
+			_ = m.tp.Shutdown(ctx)
+			return fmt.Errorf("create otlp metric exporter: %w", err)
+		}
+		mpOpts = append(mpOpts, sdkmetric.WithReader(sdkmetric.NewPeriodicReader(mexp)))
+	}
+	m.mp = sdkmetric.NewMeterProvider(mpOpts...)
+	otel.SetMeterProvider(m.mp)
+
 	if strings.TrimSpace(m.opts.OTLPEndpoint) != "" {
 		m.logger.Info("opentelemetry tracing initialized", "service", m.opts.ServiceName, "otlp_endpoint", m.opts.OTLPEndpoint)
 	} else {
@@ -91,10 +118,35 @@ func (m *Module) Start(ctx context.Context) error {
 }
 
 func (m *Module) Stop(ctx context.Context) error {
-	if m.tp == nil {
-		return nil
+	var errs []error
+	if m.mp != nil {
+		if err := m.mp.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return m.tp.Shutdown(ctx)
+	if m.tp != nil {
+		if err := m.tp.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func newOTLPMetricHTTPExporter(ctx context.Context, rawEndpoint string) (sdkmetric.Exporter, error) {
+	u, err := url.Parse(rawEndpoint)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("invalid OTLP metrics endpoint %q", rawEndpoint)
+	}
+	opts := []otlpmetrichttp.Option{
+		otlpmetrichttp.WithEndpoint(u.Host),
+	}
+	if u.Scheme == "http" {
+		opts = append(opts, otlpmetrichttp.WithInsecure())
+	}
+	if u.Path != "" && u.Path != "/" {
+		opts = append(opts, otlpmetrichttp.WithURLPath(u.Path))
+	}
+	return otlpmetrichttp.New(ctx, opts...)
 }
 
 func newOTLPHTTPExporter(ctx context.Context, rawEndpoint string) (sdktrace.SpanExporter, error) {
@@ -117,6 +169,11 @@ func newOTLPHTTPExporter(ctx context.Context, rawEndpoint string) (sdktrace.Span
 // Tracer returns an instrumentation tracer from the global TracerProvider.
 func Tracer(name string) trace.Tracer {
 	return otel.Tracer(name)
+}
+
+// Meter returns an instrumentation meter from the global MeterProvider.
+func Meter(name string) metric.Meter {
+	return otel.Meter(name)
 }
 
 // InjectTraceparent serializes the active SpanContext in ctx into a W3C traceparent string.
