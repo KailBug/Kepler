@@ -88,7 +88,7 @@ func TestChatCompletionsNonStreamingAndMultipartContent(t *testing.T) {
 		"model": "mock-gpt-4o",
 		"messages": [
 			{"role": "system", "content": "You are helpful."},
-			{"role": "user", "content": [{"type": "text", "text": "你好，"}, {"type": "text", "text": "Kepler"}]}
+			{"role": "user", "content": [{"type": "text", "text": "Hello, "}, {"type": "text", "text": "Kepler"}]}
 		]
 	}`
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions", bytes.NewBufferString(reqBody))
@@ -107,7 +107,7 @@ func TestChatCompletionsNonStreamingAndMultipartContent(t *testing.T) {
 	if out.Object != "chat.completion" || !strings.HasPrefix(out.ID, "chatcmpl-") || out.Model != "mock-gpt-4o" {
 		t.Fatalf("unexpected completion header: %+v", out)
 	}
-	if len(out.Choices) != 1 || out.Choices[0].FinishReason != "stop" || out.Choices[0].Message.Content == nil || *out.Choices[0].Message.Content != "mock: 你好，Kepler" {
+	if len(out.Choices) != 1 || out.Choices[0].FinishReason != "stop" || out.Choices[0].Message.Content == nil || *out.Choices[0].Message.Content != "mock: Hello, Kepler" {
 		t.Fatalf("unexpected completion choice: %+v", out.Choices)
 	}
 	if out.Usage == nil || out.Usage.TotalTokens != out.Usage.PromptTokens+out.Usage.CompletionTokens {
@@ -143,7 +143,7 @@ func TestChatCompletionsStreamingTextAndToolCalls(t *testing.T) {
 				}, nil
 			}
 			return mockllm.ResponsePlan{
-				Content: "你好世界，这是流式分片响应！",
+				Content: "Hello world — streaming UTF-8 chunks! café 🚀",
 			}, nil
 		}),
 	})
@@ -207,7 +207,7 @@ func TestChatCompletionsStreamingTextAndToolCalls(t *testing.T) {
 	if !gotDone || finishReason != "stop" || !gotUsage || chunkCount < 4 {
 		t.Fatalf("unexpected stream summary: done=%v finish=%q usage=%v chunks=%d", gotDone, finishReason, gotUsage, chunkCount)
 	}
-	if textBuf.String() != "你好世界，这是流式分片响应！" {
+	if textBuf.String() != "Hello world — streaming UTF-8 chunks! café 🚀" {
 		t.Fatalf("reassembled UTF-8 text = %q", textBuf.String())
 	}
 
