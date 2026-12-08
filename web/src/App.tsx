@@ -6,20 +6,20 @@ import { useSessionStream } from './useSessionStream.ts'
 type Tab = 'sessions' | 'workers' | 'gateway'
 
 const STATUS_LABEL: Record<SessionStatus, string> = {
-    idle: '空闲',
-    running: '运行中',
-    waiting_approval: '等待审批',
+    idle: 'Idle',
+    running: 'Running',
+    waiting_approval: 'Waiting Approval',
 }
 
 function formatTime(ms: number) {
     if (!ms) return '-'
-    return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false })
+    return new Date(ms).toLocaleTimeString('en-US', { hour12: false })
 }
 
 function relativeSeconds(ms: number) {
     if (!ms) return '-'
     const sec = Math.max(0, Math.round((Date.now() - ms) / 1000))
-    return sec < 60 ? `${sec}s 前` : `${Math.floor(sec / 60)}m ${sec % 60}s 前`
+    return sec < 60 ? `${sec}s ago` : `${Math.floor(sec / 60)}m ${sec % 60}s ago`
 }
 
 function formatJson(raw: string) {
@@ -75,7 +75,7 @@ export function App() {
                 <div className="brand">
                     <strong>Kepler Control Plane</strong>
                     <span className="muted">
-                        {system ? system.modules.join(' · ') : '连接中…'}
+                        {system ? system.modules.join(' · ') : 'Connecting...'}
                     </span>
                 </div>
 
@@ -95,7 +95,7 @@ export function App() {
                     <a className="jaeger-link" href={jaegerBase} target="_blank" rel="noreferrer">
                         Jaeger UI ↗
                     </a>
-                    <button className="ghost" onClick={refreshAll}>刷新</button>
+                    <button className="ghost" onClick={refreshAll}>Refresh</button>
                 </div>
             </header>
 
@@ -235,10 +235,10 @@ function SessionsView({ sessions, selectedId, onSelect, onRefresh, jaegerBase }:
                         onChange={e => setAgentId(e.target.value)}
                         placeholder="Agent ID"
                     />
-                    <button className="primary" onClick={handleCreate}>＋ 新建</button>
+                    <button className="primary" onClick={handleCreate}>+ New</button>
                 </div>
                 <div className="list-scroll">
-                    {sessions.length === 0 && <p className="empty-hint">暂无会话，点击上方新建。</p>}
+                    {sessions.length === 0 && <p className="empty-hint">No sessions yet. Click New above to create one.</p>}
                     {sessions.map(s => (
                         <button
                             key={s.id}
@@ -247,7 +247,7 @@ function SessionsView({ sessions, selectedId, onSelect, onRefresh, jaegerBase }:
                         >
                             <div className="row">
                                 <span className={`dot ${s.status}`} />
-                                <span className="title">{s.title || '新会话'}</span>
+                                <span className="title">{s.title || 'New Session'}</span>
                             </div>
                             <div className="meta">
                                 <span>{s.agentId || 'default'}</span>
@@ -263,12 +263,12 @@ function SessionsView({ sessions, selectedId, onSelect, onRefresh, jaegerBase }:
                     <>
                         <div className="session-meta-bar">
                             <div>
-                                <strong>{session.title || '新会话'}</strong>
+                                <strong>{session.title || 'New Session'}</strong>
                                 <span className="mono small"> · {session.id.slice(0, 8)}</span>
                             </div>
                             <div className="pills">
                                 <span className={`pill ${stream.status}`}>
-                                    {stream.connected ? STATUS_LABEL[stream.status] : '重连中…'}
+                                    {stream.connected ? STATUS_LABEL[stream.status] : 'Reconnecting...'}
                                 </span>
                                 <span className="pill">worker: {session.activeWorkerId || 'idle'}</span>
                                 <span className="pill">epoch: {session.leaseEpoch ?? 0}</span>
@@ -287,16 +287,16 @@ function SessionsView({ sessions, selectedId, onSelect, onRefresh, jaegerBase }:
                         </div>
 
                         <div className="messages-scroll">
-                            {timeline.length === 0 && <p className="empty-hint">发送任务开始调度到 Harness Worker。</p>}
+                            {timeline.length === 0 && <p className="empty-hint">Send a task to dispatch to a Harness Worker.</p>}
                             {timeline.map(item => {
                                 if (item.kind === 'user') return <div key={item.key} className="bubble user">{item.text}</div>
                                 if (item.kind === 'assistant') return <div key={item.key} className="bubble assistant">{item.text}</div>
                                 if (item.kind === 'turn-ended') {
                                     return (
                                         <div key={item.key} className={`turn-flag ${item.status}`}>
-                                            Turn {item.status}{item.error ? `：${item.error}` : ''}
+                                            Turn {item.status}{item.error ? `: ${item.error}` : ''}
                                             {item.status === 'failed' && stream.status === 'idle' && (
-                                                <button onClick={() => runAction(() => api.resumeSession(session.id))}>重试恢复</button>
+                                                <button onClick={() => runAction(() => api.resumeSession(session.id))}>Retry &amp; Resume</button>
                                             )}
                                         </div>
                                     )
@@ -308,31 +308,31 @@ function SessionsView({ sessions, selectedId, onSelect, onRefresh, jaegerBase }:
                                     <div key={item.key} className={`tool-card ${stateClass}`}>
                                         <div className="tool-card-head">
                                             <span className="mono">⚙ {tool.call.name}</span>
-                                            <span className="small">{waiting ? '等待人工审批' : tool.result ? (tool.result.isError ? '出错' : '完成') : '执行中'}</span>
+                                            <span className="small">{waiting ? 'Awaiting approval' : tool.result ? (tool.result.isError ? 'Error' : 'Done') : 'Running'}</span>
                                         </div>
                                         <pre>{formatJson(tool.call.arguments)}</pre>
                                         {tool.result && <pre className="tool-out">{tool.result.content}</pre>}
                                         {waiting && (
                                             <div className="approval-bar">
-                                                <span>{tool.approval?.reason ?? '高危工具需人工审批'}</span>
+                                                <span>{tool.approval?.reason ?? 'Sensitive tool requires human approval'}</span>
                                                 <button
                                                     className="danger"
-                                                    onClick={() => runAction(() => api.resolveApproval(session.id, tool.call.id, false, '控制台拒绝'))}
+                                                    onClick={() => runAction(() => api.resolveApproval(session.id, tool.call.id, false, 'Rejected in Console'))}
                                                 >
-                                                    拒绝
+                                                    Reject
                                                 </button>
                                                 <button
                                                     className="primary"
-                                                    onClick={() => runAction(() => api.resolveApproval(session.id, tool.call.id, true, '控制台批准'))}
+                                                    onClick={() => runAction(() => api.resolveApproval(session.id, tool.call.id, true, 'Approved in Console'))}
                                                 >
-                                                    批准继续
+                                                    Approve &amp; Continue
                                                 </button>
                                             </div>
                                         )}
                                     </div>
                                 )
                             })}
-                            {stream.status === 'running' && <div className="empty-hint">Worker 执行中…</div>}
+                            {stream.status === 'running' && <div className="empty-hint">Worker running...</div>}
                             <div ref={bottomRef} />
                         </div>
 
@@ -343,28 +343,28 @@ function SessionsView({ sessions, selectedId, onSelect, onRefresh, jaegerBase }:
                                 value={input}
                                 onChange={e => setInput(e.target.value)}
                                 onKeyDown={onKeyDown}
-                                placeholder="下发任务指令，Enter 发送，Shift+Enter 换行"
+                                placeholder="Send a task instruction (Enter to send, Shift+Enter for newline)"
                             />
                             {stream.status === 'running' ? (
                                 <button type="button" className="danger" onClick={() => runAction(() => api.cancelSession(session.id))}>
-                                    取消
+                                    Cancel
                                 </button>
                             ) : (
                                 <button type="submit" className="primary" disabled={!input.trim() || stream.status !== 'idle'}>
-                                    下发
+                                    Send
                                 </button>
                             )}
                         </form>
                     </>
                 ) : (
-                    <div className="empty-state">新建或选择一个会话以查看执行轨迹。</div>
+                    <div className="empty-state">Create or select a session to inspect its execution trace.</div>
                 )}
             </section>
 
             <aside className="pane events-pane">
                 <div className="pane-title">
-                    <span>PostgreSQL 事件流（Event Sourcing）</span>
-                    <span className="mono small">{stream.events.length} 条</span>
+                    <span>PostgreSQL Event Stream (Event Sourcing)</span>
+                    <span className="mono small">{stream.events.length} events</span>
                 </div>
                 <div className="list-scroll">
                     {stream.events.map(ev => (
@@ -387,24 +387,24 @@ function WorkersView({ workers }: { workers: WorkerInfo[] }) {
     return (
         <div className="panel-wrap">
             <div className="section-head">
-                <h2>已注册 Harness Workers</h2>
-                <span className="muted">演示 kill -9 宕机接管时，失联节点在租约/心跳超时后自动标为 stale</span>
+                <h2>Registered Harness Workers</h2>
+                <span className="muted">During kill -9 failover, unreachable nodes are automatically marked stale after lease/heartbeat timeout</span>
             </div>
             <table className="data-table">
                 <thead>
                     <tr>
-                        <th>状态</th>
+                        <th>Status</th>
                         <th>Worker ID</th>
                         <th>Runtime</th>
-                        <th>版本</th>
-                        <th>活跃任务</th>
-                        <th>能力标签</th>
-                        <th>最近心跳</th>
+                        <th>Version</th>
+                        <th>Active Tasks</th>
+                        <th>Capabilities</th>
+                        <th>Last Heartbeat</th>
                     </tr>
                 </thead>
                 <tbody>
                     {workers.length === 0 && (
-                        <tr><td colSpan={7} className="empty-cell">暂无已注册 Worker，请启动 Kepler-Harness Worker（npm run start:worker）。</td></tr>
+                        <tr><td colSpan={7} className="empty-cell">No registered Workers yet. Start a Kepler-Harness Worker (npm run start:worker).</td></tr>
                     )}
                     {workers.map(w => (
                         <tr key={w.id}>
@@ -434,15 +434,15 @@ function GatewayAuditView({ tools, audit, onJumpSession }: {
     return (
         <div className="panel-wrap">
             <div className="section-head">
-                <h2>MCP Gateway 注册工具与治理策略</h2>
+                <h2>MCP Gateway Registered Tools &amp; Governance Policy</h2>
             </div>
             <table className="data-table">
                 <thead>
                     <tr>
-                        <th>工具名</th>
-                        <th>策略动作</th>
-                        <th>策略说明 / 审批原因</th>
-                        <th>描述</th>
+                        <th>Tool Name</th>
+                        <th>Policy Effect</th>
+                        <th>Policy / Approval Reason</th>
+                        <th>Description</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -454,7 +454,7 @@ function GatewayAuditView({ tools, audit, onJumpSession }: {
                                     {t.policyEffect ?? (t.requireApproval ? 'require_approval' : 'allow')}
                                 </span>
                             </td>
-                            <td>{t.policyReason || (t.requireApproval ? '高危工具需审批' : '-')}</td>
+                            <td>{t.policyReason || (t.requireApproval ? 'Sensitive tool requires approval' : '-')}</td>
                             <td>{t.description}</td>
                         </tr>
                     ))}
@@ -462,27 +462,27 @@ function GatewayAuditView({ tools, audit, onJumpSession }: {
             </table>
 
             <div className="section-head" style={{ marginTop: 24 }}>
-                <h2>工具执行审计日志（脱敏 + 幂等记录）</h2>
+                <h2>Tool Execution Audit Logs (Redacted + Idempotency)</h2>
                 <select value={toolFilter} onChange={e => setToolFilter(e.target.value)}>
-                    <option value="">全部工具</option>
+                    <option value="">All Tools</option>
                     {tools.map(t => <option key={t.name} value={t.name}>{t.name}</option>)}
                 </select>
             </div>
             <table className="data-table">
                 <thead>
                     <tr>
-                        <th>时间</th>
-                        <th>工具</th>
-                        <th>状态</th>
-                        <th>耗时</th>
-                        <th>会话</th>
+                        <th>Time</th>
+                        <th>Tool</th>
+                        <th>Status</th>
+                        <th>Duration</th>
+                        <th>Session</th>
                         <th>Idempotency Key</th>
-                        <th>输出 / 错误预览（已脱敏）</th>
+                        <th>Output / Error Preview (Redacted)</th>
                     </tr>
                 </thead>
                 <tbody>
                     {filteredAudit.length === 0 && (
-                        <tr><td colSpan={7} className="empty-cell">暂无工具调用审计记录。</td></tr>
+                        <tr><td colSpan={7} className="empty-cell">No tool execution audit entries yet.</td></tr>
                     )}
                     {filteredAudit.map(entry => (
                         <tr key={entry.id}>
