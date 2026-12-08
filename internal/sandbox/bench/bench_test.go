@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/KailBug/Kepler/internal/sandbox"
 	"github.com/KailBug/Kepler/internal/sandbox/docker"
+	"github.com/KailBug/Kepler/internal/sandbox/pool"
 )
 
 type fakeProvider struct {
@@ -230,6 +233,117 @@ func TestSandboxColdStartBaseline(t *testing.T) {
 			t.Fatalf("write %s: %v", outPath, err)
 		}
 	}
+}
+
+// TestSandboxWarmPoolComparison runs side-by-side Cold Start vs Warm Pool benchmarks across
+// runc and runsc, reporting per-phase P50/P99 latency, Warm Pool hit rate, and warm duration.
+//
+// Example:
+//
+//	KEPLER_TEST_DOCKER_CMD="wsl -e docker" KEPLER_BENCH_ITERATIONS=10 go test -v -timeout=10m -run TestSandboxWarmPoolComparison ./internal/sandbox/bench
+func TestSandboxWarmPoolComparison(t *testing.T) {
+	dockerCmd := strings.TrimSpace(os.Getenv("KEPLER_TEST_DOCKER_CMD"))
+	if dockerCmd == "" {
+		t.Skip("set KEPLER_TEST_DOCKER_CMD (e.g. 'wsl -e docker' or 'docker') to run Cold vs Warm Pool comparison")
+	}
+
+	runtimes := benchRuntimesFromEnv()
+	iterations := benchIntEnv("KEPLER_BENCH_ITERATIONS", 10)
+	warmup := benchIntEnv("KEPLER_BENCH_WARMUP", 1)
+	minIdle := benchIntEnv("KEPLER_BENCH_POOL_MIN_IDLE", 4)
+	maxTotal := benchIntEnv("KEPLER_BENCH_POOL_MAX_TOTAL", 8)
+	warmWorkers := benchIntEnv("KEPLER_BENCH_POOL_WORKERS", 4)
+	image := strings.TrimSpace(os.Getenv("KEPLER_BENCH_IMAGE"))
+
+	var reports []Report
+	for _, rt := range runtimes {
+		spec := sandbox.DefaultSpec(rt)
+		if image != "" {
+			spec.Image = image
+		}
+
+		// 1. Cold start baseline
+		coldProvider := docker.New(docker.Options{
+			CommandPrefix:  docker.ParseCommandPrefix(dockerCmd),
+			DefaultRuntime: rt,
+			DefaultImage:   spec.Image,
+		})
+		coldReport, err := Run(context.Background(), coldProvider, Config{
+			Label:       "cold/" + rt,
+			Spec:        spec,
+			Warmup:      warmup,
+			Iterations:  iterations,
+			Concurrency: 1,
+		})
+		if err != nil {
+			t.Fatalf("cold benchmark (%s): %v", rt, err)
+		}
+		reports = append(reports, coldReport)
+
+		// 2. Warm Pool (pre-warmed idle containers + async use-once-burn release & replenish)
+		instID := fmt.Sprintf("bench-pool-%s-%d", rt, time.Now().UnixNano())
+		poolInner := docker.New(docker.Options{
+			CommandPrefix:  docker.ParseCommandPrefix(dockerCmd),
+			DefaultRuntime: rt,
+			DefaultImage:   spec.Image,
+			Labels:         sandbox.PoolLabels(instID),
+		})
+		warmPool, err := pool.New(poolInner, pool.Options{
+			InstanceID:          instID,
+			MinIdle:             minIdle,
+			MaxTotal:            maxTotal,
+			WarmWorkers:         warmWorkers,
+			PrewarmSpecs:        []sandbox.Spec{spec},
+			HealthCheckInterval: -1,
+			ReapInterval:        -1,
+			Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("pool.New(%s): %v", rt, err)
+		}
+
+		deadline := time.Now().Add(45 * time.Second)
+		for time.Now().Before(deadline) && warmPool.Stats().Idle < minIdle {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if st := warmPool.Stats(); st.Idle < minIdle {
+			_ = warmPool.Close(context.Background())
+			t.Fatalf("pool(%s) did not warm to MinIdle=%d: %+v", rt, minIdle, st)
+		}
+
+		poolReport, err := Run(context.Background(), warmPool, Config{
+			Label:       "pool/" + rt,
+			Spec:        spec,
+			Warmup:      warmup,
+			Iterations:  iterations,
+			Concurrency: 1,
+		})
+		st := warmPool.Stats()
+
+		closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		closeErr := warmPool.Close(closeCtx)
+		cancel()
+		if err != nil {
+			t.Fatalf("warm pool benchmark (%s): %v", rt, err)
+		}
+		if closeErr != nil {
+			t.Fatalf("warmPool.Close(%s): %v", rt, closeErr)
+		}
+
+		reports = append(reports, poolReport)
+		t.Logf("[%s] poolStats: hits=%d misses=%d hitRate=%.1f%% warmOk=%d warmErr=%d avgWarm=%.1fms maxWarm=%.1fms",
+			poolReport.Label, st.Hits, st.Misses, st.HitRate*100, st.WarmSuccesses, st.WarmErrors,
+			st.AvgWarmLatencyMs, st.MaxWarmLatencyMs)
+		t.Logf("[%s vs %s] Acquire P50: %s -> %s | Acquire+Exec P50: %s -> %s | Total P50: %s -> %s | Total P99: %s -> %s",
+			coldReport.Label, poolReport.Label,
+			FormatDurationMs(coldReport.Acquire.P50), FormatDurationMs(poolReport.Acquire.P50),
+			FormatDurationMs(coldReport.AcquireExec.P50), FormatDurationMs(poolReport.AcquireExec.P50),
+			FormatDurationMs(coldReport.Total.P50), FormatDurationMs(poolReport.Total.P50),
+			FormatDurationMs(coldReport.Total.P99), FormatDurationMs(poolReport.Total.P99),
+		)
+	}
+
+	t.Logf("\n%s", FormatMarkdownTable(reports))
 }
 
 // BenchmarkSandboxColdStart runs Go's testing.B harness for Acquire -> Exec(print) -> Release
