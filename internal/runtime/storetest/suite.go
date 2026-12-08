@@ -28,7 +28,7 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("unexpected initial session: %+v", sess)
 		}
 
-		turnID, ev, task, err := store.SubmitUserMessage(ctx, sess.ID, "你好，Kepler")
+		turnID, ev, task, err := store.SubmitUserMessage(ctx, sess.ID, "Hello, Kepler")
 		if err != nil {
 			t.Fatalf("SubmitUserMessage: %v", err)
 		}
@@ -37,7 +37,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		// Submitting while running must be rejected.
-		if _, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "并发输入"); !errors.Is(err, runtime.ErrSessionBusy) {
+		if _, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "concurrent input"); !errors.Is(err, runtime.ErrSessionBusy) {
 			t.Fatalf("expected ErrSessionBusy, got %v", err)
 		}
 
@@ -45,7 +45,7 @@ func Run(t *testing.T, newStore Factory) {
 		if err != nil {
 			t.Fatalf("GetSession: %v", err)
 		}
-		if gotSess.Title != "你好，Kepler" || gotSess.LastSeq != 1 || len(gotEvs) != 1 {
+		if gotSess.Title != "Hello, Kepler" || gotSess.LastSeq != 1 || len(gotEvs) != 1 {
 			t.Fatalf("unexpected GetSession: sess=%+v evs=%d", gotSess, len(gotEvs))
 		}
 	})
@@ -74,7 +74,7 @@ func Run(t *testing.T, newStore Factory) {
 		if err != nil {
 			t.Fatalf("CreateSession: %v", err)
 		}
-		turnID, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "计算 2+3")
+		turnID, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "compute 2+3")
 		if err != nil {
 			t.Fatalf("SubmitUserMessage: %v", err)
 		}
@@ -102,7 +102,7 @@ func Run(t *testing.T, newStore Factory) {
 		lastSeq, err := store.AppendEvents(ctx, sess.ID, acqA.Task.Lease.LeaseID, 1, []runtime.Event{{
 			TurnID:  turnID,
 			Type:    "assistant",
-			Payload: json.RawMessage(`{"text":"思考中"}`),
+			Payload: json.RawMessage(`{"text":"thinking"}`),
 		}})
 		if err != nil || lastSeq != 2 {
 			t.Fatalf("AppendEvents(A): lastSeq=%d err=%v", lastSeq, err)
@@ -175,7 +175,7 @@ func Run(t *testing.T, newStore Factory) {
 		if err != nil {
 			t.Fatalf("CreateSession: %v", err)
 		}
-		turnID, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "写入文件")
+		turnID, _, _, err := store.SubmitUserMessage(ctx, sess.ID, "write file")
 		if err != nil {
 			t.Fatalf("SubmitUserMessage: %v", err)
 		}
@@ -227,7 +227,7 @@ func Run(t *testing.T, newStore Factory) {
 		if err != nil {
 			t.Fatalf("CreateSession: %v", err)
 		}
-		_, _, createdTask, err := store.SubmitUserMessage(ctx, sess.ID, "测试重试元数据")
+		_, _, createdTask, err := store.SubmitUserMessage(ctx, sess.ID, "test retry metadata")
 		if err != nil {
 			t.Fatalf("SubmitUserMessage: %v", err)
 		}
@@ -281,7 +281,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		// Completed task cannot be cancelled -> ErrTaskTerminal.
-		_, _, task2, err := store.SubmitUserMessage(ctx, sess.ID, "第二轮完成")
+		_, _, task2, err := store.SubmitUserMessage(ctx, sess.ID, "second turn completed")
 		if err != nil {
 			t.Fatalf("SubmitUserMessage(2): %v", err)
 		}
@@ -305,7 +305,7 @@ func Run(t *testing.T, newStore Factory) {
 		if err != nil {
 			t.Fatalf("CreateSession(1): %v", err)
 		}
-		_, _, task1, err := store.SubmitUserMessage(ctx, sess1.ID, "连续崩溃任务")
+		_, _, task1, err := store.SubmitUserMessage(ctx, sess1.ID, "crash-loop task")
 		if err != nil {
 			t.Fatalf("SubmitUserMessage(1): %v", err)
 		}
@@ -332,7 +332,7 @@ func Run(t *testing.T, newStore Factory) {
 		if err != nil {
 			t.Fatalf("CreateSession(2): %v", err)
 		}
-		_, _, task2, err := store.SubmitUserMessage(ctx, sess2.ID, "后续健康任务")
+		_, _, task2, err := store.SubmitUserMessage(ctx, sess2.ID, "subsequent healthy task")
 		if err != nil {
 			t.Fatalf("SubmitUserMessage(2): %v", err)
 		}
@@ -404,7 +404,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		// User can submit a new message on sess1 since it returned to idle.
-		if _, _, followTask, err := store.SubmitUserMessage(ctx, sess1.ID, "死信后继续对话"); err != nil || followTask.Attempts != 0 {
+		if _, _, followTask, err := store.SubmitUserMessage(ctx, sess1.ID, "continue after dead-letter"); err != nil || followTask.Attempts != 0 {
 			t.Fatalf("SubmitUserMessage after dead-letter: task=%+v err=%v", followTask, err)
 		}
 	})
@@ -417,7 +417,7 @@ func Run(t *testing.T, newStore Factory) {
 		if err != nil {
 			t.Fatalf("CreateSession: %v", err)
 		}
-		_, _, task, err := store.SubmitUserMessage(ctx, sess.ID, "429 重试耗尽")
+		_, _, task, err := store.SubmitUserMessage(ctx, sess.ID, "429 retries exhausted")
 		if err != nil {
 			t.Fatalf("SubmitUserMessage: %v", err)
 		}
@@ -475,7 +475,7 @@ func Run(t *testing.T, newStore Factory) {
 		if err != nil {
 			t.Fatalf("CreateSession: %v", err)
 		}
-		turnID, _, task1, err := store.SubmitUserMessage(ctx, sess.ID, "运行中取消任务")
+		turnID, _, task1, err := store.SubmitUserMessage(ctx, sess.ID, "cancel running task")
 		if err != nil {
 			t.Fatalf("SubmitUserMessage(1): %v", err)
 		}
