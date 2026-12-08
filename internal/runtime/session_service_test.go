@@ -50,7 +50,7 @@ func TestSessionServiceStreamAndWorkerEndToEnd(t *testing.T) {
 	}
 	sessID := created.GetSession().GetId()
 
-	sent, err := sessions.SendMessage(ctx, &keplerv1.SendMessageRequest{SessionId: sessID, Text: "你好"})
+	sent, err := sessions.SendMessage(ctx, &keplerv1.SendMessageRequest{SessionId: sessID, Text: "hello"})
 	if err != nil || sent.GetTurnId() == "" {
 		t.Fatalf("SendMessage: resp=%v err=%v", sent, err)
 	}
@@ -69,7 +69,7 @@ func TestSessionServiceStreamAndWorkerEndToEnd(t *testing.T) {
 
 	// Should replay user event (seq=1) and status=RUNNING immediately.
 	f1, err := stream.Receive()
-	if err != nil || f1.GetEvent().GetSeq() != 1 || f1.GetEvent().GetUser().GetText() != "你好" {
+	if err != nil || f1.GetEvent().GetSeq() != 1 || f1.GetEvent().GetUser().GetText() != "hello" {
 		t.Fatalf("frame 1 = %v, err = %v", f1, err)
 	}
 	f2, err := stream.Receive()
@@ -88,7 +88,7 @@ func TestSessionServiceStreamAndWorkerEndToEnd(t *testing.T) {
 		LeaseId:   task.GetLease().GetLeaseId(),
 		Epoch:     task.GetLease().GetEpoch(),
 		Events: []*keplerv1.SessionEvent{
-			{TurnId: task.GetTurnId(), Payload: &keplerv1.SessionEvent_Assistant{Assistant: &keplerv1.AssistantEvent{Text: "你好，我是 Kepler"}}},
+			{TurnId: task.GetTurnId(), Payload: &keplerv1.SessionEvent_Assistant{Assistant: &keplerv1.AssistantEvent{Text: "Hello, I am Kepler"}}},
 			{TurnId: task.GetTurnId(), Payload: &keplerv1.SessionEvent_TurnEnded{TurnEnded: &keplerv1.TurnEndedEvent{Status: keplerv1.TurnStatus_TURN_STATUS_COMPLETED}}},
 		},
 	}); err != nil {
@@ -117,7 +117,7 @@ func TestSessionServiceStreamAndWorkerEndToEnd(t *testing.T) {
 			gotIdle = true
 		}
 	}
-	if len(gotEvents) != 2 || gotEvents[0].GetSeq() != 2 || gotEvents[0].GetAssistant().GetText() != "你好，我是 Kepler" || gotEvents[1].GetSeq() != 3 {
+	if len(gotEvents) != 2 || gotEvents[0].GetSeq() != 2 || gotEvents[0].GetAssistant().GetText() != "Hello, I am Kepler" || gotEvents[1].GetSeq() != 3 {
 		t.Fatalf("unexpected live events: %+v", gotEvents)
 	}
 }
@@ -163,7 +163,7 @@ func TestCancelSessionAndCancelTaskConnectRPC(t *testing.T) {
 	}
 	sessID := created.GetSession().GetId()
 
-	if _, err := sessions.SendMessage(ctx, &keplerv1.SendMessageRequest{SessionId: sessID, Text: "长耗时任务"}); err != nil {
+	if _, err := sessions.SendMessage(ctx, &keplerv1.SendMessageRequest{SessionId: sessID, Text: "long-running task"}); err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
 	acq, err := workers.AcquireTask(ctx, &keplerv1.AcquireTaskRequest{WorkerId: "w-cancel", WaitTimeoutMs: 500})
