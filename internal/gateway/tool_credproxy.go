@@ -91,19 +91,19 @@ func RegisterCredentialProxyTool(gw *Gateway, opts CredentialProxyOptions) error
 		"properties": map[string]any{
 			"target": map[string]any{
 				"type":        "string",
-				"description": "网关托管凭证的目标服务名（可用目标：" + strings.Join(targetNames, ", ") + "）",
+				"description": "Target service name with gateway-managed credentials (available targets: " + strings.Join(targetNames, ", ") + ")",
 			},
 			"method": map[string]any{
 				"type":        "string",
 				"enum":        []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
-				"description": "HTTP 请求方法",
+				"description": "HTTP request method",
 			},
 			"path": map[string]any{
 				"type":        "string",
-				"description": "以 / 开头的相对路径，例如 /v1/items",
+				"description": "Relative path starting with /, e.g. /v1/items",
 			},
 			"body": map[string]any{
-				"description": "可选的 JSON 请求体",
+				"description": "Optional JSON request body",
 			},
 		},
 		"required": []string{"target", "method", "path"},
@@ -113,7 +113,7 @@ func RegisterCredentialProxyTool(gw *Gateway, opts CredentialProxyOptions) error
 	return gw.Register(Tool{
 		Metadata: ToolMetadata{
 			Name:            "http_proxy",
-			Description:     "通过 MCP Gateway 向受控上游服务发起 HTTP 请求；业务密钥由网关自动注入，Agent 无法接触明文凭证。",
+			Description:     "Send HTTP requests to controlled upstream services via MCP Gateway; business secrets are injected automatically by the gateway so the Agent never sees plaintext credentials.",
 			InputSchema:     schemaRaw,
 			RequireApproval: opts.RequireApproval,
 		},
