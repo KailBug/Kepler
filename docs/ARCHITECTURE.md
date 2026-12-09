@@ -1,154 +1,149 @@
-# Kepler： 面向生产环境的 AI Agent 执行与治理基础设施
+# Kepler：面向 AI Agent 的持久化工具执行与安全沙箱内核
 
-> **项目定位**：一套面向规模化生产环境的 **Agent 运行时、安全沙箱与全生命周期治理底座**。
+> **项目定位**：**Durable Action & Sandbox Runtime for AI Agents** —— 让任何 AI Agent 的代码执行与 MCP 工具调用具备**强隔离（gVisor）、亚百毫秒预热、零明文密钥、跨崩溃恰好执行一次（Exactly-once）、可挂起审批与工作区时光回滚**的生产级底层原语。
 
-> **开发策略**：「1 个极简内核 + 1~2 个硬核基建深水区」。本项目与独立的 **Agent Harness（TypeScript）** 形成双项目联动，天然验证**跨语言、异构 Agent 统一纳管（Managed / BYO）**的工程架构。
+> **生态位与边界（Sharp Horizontal Primitive）**：Kepler 拒绝做大包大揽的“全栈拼盘式 Agent 平台”，而是卡位现代开源 Agent 基础设施栈中的 **行动与执行层（Action & Execution Layer）** —— 与 **OpenViking**（上下文/记忆层）、**PageIndex**（检索层）、**Langfuse**（观测与评测层）等横向标准件**正交并列、通过标准协议（MCP / OTLP）互操作**。既支持 Claude Code、Codex、Cursor、LangGraph 等任意外部 Agent **30 秒零改造通过 MCP 接入**，也提供官方轻量级参考执行内核 **`Kepler-Harness`（TypeScript Worker SDK）** 支撑 7×24 小时分布式后台长任务。
 
-## 1. 背景与核心痛点 (Why This Project?)
+---
 
-当 AI Agent 从 Demo 阶段进入真实生产环境时，决定其最终效果与可靠性的已不再仅仅是底层大模型，而是 **Model、Harness、Context、Tool、Data 与 Execution Architecture** 的协同。本项目旨在解决生产级 Agent 落地过程中的五大工程难题：
+## 1. 背景与核心痛点 (Why Kepler?)
 
-1. **长周期任务极易中断与丢失状态**：多步推理和外部工具调用耗时可能长达数分钟甚至数小时，进程重启、网络抖动或实例缩容会导致上下文和执行进度全部丢失，且缺乏幂等保障。
-2. **执行逻辑与模型/框架高度耦合**：Agent Loop、上下文组装、工具调用、人工审批（HITL）与可观测性混杂在一起，难以灵活切换 ReAct、Planner-Executor 或 Multi-Agent 等执行范式。
-3. **上下文窗口与成本约束**：长程任务中 Token 爆炸与信息衰减并存，缺乏系统化的 Context Engineering 与分层记忆管理。
-4. **工具执行与权限安全边界缺失**：Agent 执行代码或调用 MCP Server 时缺乏隔离沙箱、细粒度凭证委托（Delegated Auth）与网络/文件访问控制，存在容器逃逸与密钥泄露风险。
-5. **非确定性系统的发布与演进困难**：修改 Prompt、模型版本或工具定义后，缺乏统一的 Trace、自动化回归评测与上线门禁（Release Gate），无法形成持续优化的闭环。
+当 AI Agent 从本地玩具走向真实生产与多工具协同时，**行动与执行层（Action Execution）** 暴露出三大最致命的工程鸿沟：
+
+1. **不可信代码与第三方 MCP 工具在宿主机裸奔**：Agent 生成的代码或社区 `npx / uvx` MCP Server 直接在宿主环境运行，一旦遭遇恶意代码、死循环、Fork 炸弹、供应链投毒或 Prompt 注入，极易导致容器逃逸、内网扫描与整机明文 API Key 泄露；而传统冷启动强隔离沙箱又往往有秒级延迟。
+2. **长周期执行易中断且外部副作用无法保证“恰好一次”**：多步工具执行与后台任务随时可能遭遇进程重启、OOM、`kill -9` 或模型 API 429 抖动。缺乏持久化事件溯源、租约栅栏（Fencing）与跨崩溃工具幂等锁时，要么前功尽弃，要么在重试中造成重复扣费、重复写库、重复发通知等灾难性双写故障（Dual-Write Gap）。
+3. **执行内核（Harness）与底层基础设施紧耦合**：很多框架把 Agent 推理循环、审批挂起（HITL）、工具鉴权、沙箱生命周期与状态持久化揉死在同一进程内，既无法让外部现成 Agent 低成本复用安全底座，也无法在不入侵推理内核的前提下实现跨节点故障热迁移与时光回滚（Time-Travel Replay）。
+
+---
 
 ## 2. 系统总体架构 (Architecture Overview)
 
-系统采用**控制面（Control Plane）与数据/执行面（Data/Execution Plane）分离**的设计，覆盖从 `Build -> Evaluate -> Gate -> Release -> Run -> Observe -> Evolve` 的完整闭环：
+系统严格遵循 **外部 Agent 无侵入接入（Harness-Agnostic）** 与 **控制/持久面 vs. 隔离执行面分离** 的设计：
 
-```other
-+-------------------------------------------------------------------------+
-|                   Agent Control Plane (Golang)                          |
-|  [Artifact Registry]  [Lifecycle & Release]  [IAM & Policy]  [Cost/Quota]|
-+------------------------------------+------------------------------------+
-                                     | (Unified Protocol: gRPC / HTTP / MCP)
-+------------------------------------v------------------------------------+
-|                      Execution & Runtime Plane                          |
-|                                                                         |
-|  +-------------------------------+   +-------------------------------+  |
-|  |   Harness Kernel (Project A)  |   |   Context & Memory (Pluggable)|  |
-|  | - TypeScript + Zod + MCP SDK  |<->| - OpenViking (viking:// VFS)  |  |
-|  | - Pluggable Loop (ReAct/Plan) |   | - L0/L1/L2 On-Demand Loading  |  |
-|  | - HITL Approval & OTel Hooks  |   | - Grounding & RAG Pipeline    |  |
-|  +---------------+---------------+   +-------------------------------+  |
-|                  |                                                      |
-|  +---------------v---------------+   +-------------------------------+  |
-|  | Managed Durable Runtime (Go)  |   | MCP Gateway & Secure Sandbox  |  |
-|  | - PostgreSQL Event Sourcing   |<->| - MCP Gateway (Credential Proxy) |
-|  | - Session/Turn/Event State    |   | - SandboxProvider Interface   |  |
-|  | - Skip-Locked Queue & Replay  |   | - gVisor Pool / OpenSandbox   |  |
-|  | - Tool Idempotency & Leasing  |   | - Network/FS ACL & Isolation  |  |
-|  +---------------+---------------+   +-------------------------------+  |
-+------------------+------------------------------------------------------+
-                   | (OpenTelemetry OTLP - GenAI Semantic Conventions)
-+------------------v------------------------------------------------------+
-|                   Evaluation & Evolution Platform                       |
-|  [Jaeger / Langfuse]  [Dataset & Evaluators]  [Release Gate]  [BadCase] |
-+-------------------------------------------------------------------------+
+```mermaid
+flowchart TB
+    subgraph Clients["接入层：任意外部 Agent 或托管 Worker"]
+        BYO["外部 BYO MCP Clients\nClaude Code · Codex · Cursor · LangGraph"]
+        HW["Kepler-Harness Worker SDK (TypeScript)\n无侵入推理循环 · 事件重放 · HITL 挂起恢复"]
+        UI["Kepler Console (React + Vite)\nSessions · Workers · Gateway & Audit · Time-Travel"]
+    end
+
+    subgraph Kepler["keplerd 核心底座 (Golang Modular Monolith / Multi-Instance)"]
+        API["统一接入面\nREST + SSE (seq 续传) · Connect-RPC · Streamable HTTP /mcp"]
+        RT["Durable Runtime (持久化状态机)\nEvent Sourcing · SKIP LOCKED 调度\nLease / Epoch Fencing · Cancel 贯通"]
+        GW["MCP Security Gateway (工具治理与安全总闸)\nYAML Policy & RBAC · HITL 审批拦截\n凭证隔离注入 & 域名白名单出网代理\n跨崩溃工具幂等锁 · 全量脱敏审计"]
+        SB["Sandbox & Workspace Engine (隔离执行引擎)\nSandboxProvider · gVisor Warm Pool & Reaper\nEngine Socket + kepler-execd 流式执行\nTime-Travel Workspace 快照与回滚"]
+    end
+
+    subgraph Storage["存储与隔离运行时"]
+        DB[("PostgreSQL 16 (生产集群)\n或 SQLite / Memory (单二进制秒起)")]
+        GV["gVisor (runsc) / Docker 隔离池\n受控运行 python_exec 与沙箱化第三方 stdio MCP"]
+    end
+
+    subgraph Peers["正交生态协同 (标准协议对接，非内置耦合)"]
+        OTEL["Jaeger / Langfuse\n(OpenTelemetry OTLP)"]
+        CTX["OpenViking / PageIndex / 业务 MCP\n(作为上游 MCP Server 受控纳管)"]
+    end
+
+    UI <-->|"HTTP / SSE"| API
+    BYO -->|"MCP Streamable HTTP"| API
+    HW <-->|"Connect-RPC + MCP"| API
+    API --> RT & GW
+    RT <--> DB
+    GW <--> DB
+    GW --> SB
+    SB --> GV
+    GW -.->|"受控代理 / 沙箱托管"| CTX
+    RT & GW & SB & HW -.->|"W3C traceparent / OTLP"| OTEL
 ```
 
-### 双项目联动设计 (Dual-Repo Synergy)
+### 双仓协同设计 (Dual-Repo Synergy)
 
-- **Project A — Agent Harness（TypeScript）**：专注于 AI 原生执行循环、Schema 校验（Zod）、流式输出与多范式编排（ReAct / Plan-and-Execute），可独立运行（内置本地 Web 交互入口），也可作为被托管的执行引擎接入底座。
-- **Project B — AgentSphere-Lite（Golang）**：专注于高并发调度、持久化状态机、容器/沙箱隔离池与 MCP 安全网关。通过 **Connect-RPC + protobuf** 协议托管 Project A，实战验证**异构、跨语言 Agent 纳管**能力。
-- **联动分工**：采用「**Worker 领任务 + Harness 跑循环 + Go 端存状态**」模式——Harness 作为无状态 Worker 主动拉取任务并执行推理循环，所有持久化事件与租约状态统一由 Go 侧 Runtime 落盘管理；protobuf 协议定义统一存放在 Kepler 仓库。
+- **`Kepler`（本仓库，Golang 核心底座）**：对外主打的独立开源基础设施单品。负责持久化状态机、分布式租约调度、MCP 安全网关、第三方 MCP 沙箱化托管、gVisor Warm Pool 及时间旅行工作区快照。支持单二进制零依赖秒起，也支持基于 PostgreSQL 的多实例水平扩展。
+- **`Kepler-Harness`（配套仓库，TypeScript 微内核与官方 Worker SDK）**：对标 Temporal TS Worker SDK 的定位。自身是一个干净解耦的 Agent 推理微内核（可本地独立运行），通过外围插件（`@kepler/worker`、`@kepler/session-remote`、`@kepler/tools-mcp`、`@kepler/telemetry-otel`）零侵入接入 `keplerd`，用于完整验证和展示 **Production Harness × Durable Runtime** 的边界契约设计。
+
+---
 
 ## 3. 核心模块拆解 (Core Modules)
 
-### 模块一：Harness Kernel（微内核执行引擎 — Project A）
+### 模块一：Durable Runtime（持久化执行状态机 — 核心深水区一）
 
-将 Agent 的核心推理循环抽象为模块化、可组合、可扩展的微内核：
+借鉴 **Durable Execution（Temporal / Restate）** 思想，确保“执行节点随时可被 `kill -9`，任务进度永不丢失、外部副作用永不重复”：
 
-- **能力解耦**：将 Model Adapter、Agent Loop、Context Assembly、Tool Dispatcher、HITL Approval（人工审批挂起/恢复）和 Telemetry Hooks 彻底解耦。
-- **多范式支持**：通过插件化策略支持 `ReAct`、`Workflow`、`Planner-Executor`、`Multi-Agent` 等不同执行架构，避免被单一框架绑死。
-- **模型演进适配**：屏蔽底层不同模型厂商在 Tool Calling、Reasoning Token、Structured Output 上的协议差异。
+- **事件溯源状态模型**：定义标准化的 `Session`、`Turn`、`Event`（不可变追加日志）、`Task`（含重试与死信队列）与 `Workspace` 状态机。
+- **无锁竞争调度与脑裂防护**：基于 PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED`、自适应心跳续租与单调递增 **`lease_epoch` 栅栏（Fencing）**，彻底阻断僵尸 Worker 假死写回导致的脑裂。
+- **跨崩溃幂等与端到端取消**：通过 `tool_idempotency` 表（含悬挂 `in_progress` 锁超时接管）闭合外部副作用已执行但事件未落盘的 Dual-Write Gap；支持用户 `Cancel` 信号跨进程直达 Worker `AbortController` 与 MCP `notifications/cancelled`。
+- **可插拔多实例事件广播**：抽象 `runtime.Notifier`，支持单机内存广播与多 `keplerd` 实例共享的 PostgreSQL `LISTEN/NOTIFY`（实测跨实例 SSE P99 `~11ms`，含断线重连补偿）。
 
-### 模块二：Managed Runtime（持久化长任务运行时 — 核心深水区一）
+### 模块二：MCP Security Gateway（工具安全总闸与沙箱化托管 — 核心深水区二）
 
-借鉴 **Durable Execution（如 Temporal / Restate）** 思想，保证“计算实例可随时被替换，但任务状态与结果永不丢失”：
+为自有工具和第三方 MCP 生态提供零信任安全执行边界：
 
-- **核心状态模型**：定义标准化的 `Session`（会话）、`Turn`（轮次）、`Event`（不可变事件流）、`Deployment` 与 `Workspace` 状态机。
-- **事件溯源与轻量调度**：以 PostgreSQL 作为强一致状态底座（Append-only `events` 表 + `JSONB` 载荷），结合 `SELECT ... FOR UPDATE SKIP LOCKED` 与租约（Lease）机制实现轻量级分布式任务调度与 Worker 故障自动接管。
-- **断点恢复与幂等执行**：持久化每一步模型输出与工具调用结果，Worker 遭遇 `kill -9` 宕机后可在其他节点无缝 Replay 并继续执行；为具有外部副作用的工具调用提供 `Idempotency Key` 机制，防止重试引发重复写入或扣费。
-- **实时事件广播**：通过 Redis Streams（或 PostgreSQL `LISTEN/NOTIFY`）向控制面与前端推送 SSE 实时执行状态。
+- **上游 MCP 统一收口与沙箱化托管**：聚合内置工具、远程 Streamable HTTP MCP 与本地 `stdio` MCP Server；支持**将不可信的第三方 `stdio` MCP Server 直接关进 gVisor 沙箱运行**，从根源隔离供应链风险。
+- **凭证隔离与域名白名单出网代理（Credential & Egress Proxy）**：API Key、Bearer Token 与委托 OAuth 凭证统一托管在网关层，**Agent、Prompt 与沙箱内部永远接触不到明文密钥**；沙箱默认彻底断网，受控场景仅允许经网关侧域名白名单 + SSRF 防护 + 凭证自动注入安全出网，响应与审计自动执行 `[REDACTED]` 脱敏。
+- **细粒度策略、RBAC 与 HITL 审批**：声明式 YAML 策略引擎结合租户/`agentId` 身份实现 `allow / require_approval / deny` 分级治理；高危写操作自动挂起会话等待人工批准，所有调用全量落盘审计日志。
 
-### 模块三：Context, Memory & Knowledge（上下文与记忆引擎）
+### 模块三：Secure Sandbox, Warm Pool & Time-Travel Workspace（强隔离执行面 — 核心深水区三）
 
-解决有限上下文窗口与成本约束下的信息获取与保留问题，**与 Runtime 强一致状态库解耦**：
+在极致安全隔离的前提下，把代码执行与工作区状态管理压到原生交互级体验：
 
-- **分层按需加载**：接入 **OpenViking** 作为可插拔的上下文数据库后端，基于 `viking://` 虚拟文件系统范式统一组织 Resources、Memory 与 Skills，支持 L0/L1/L2 分层按需加载以降低 Token 消耗。
-- **Context Engineering**：实现动态上下文预算分配、历史消息压缩/摘要（Compaction）以及 KV-Cache 友好的 Prompt 组装策略。
-- **Grounding 与 Vectorless RAG with PageIndex**：提供可插拔的检索增强接口，确保外部知识注入可溯源、可验证。
+- **`SandboxProvider` 与 gVisor Warm Pool**：解耦底层容器/微虚机技术，默认基于 **Docker + gVisor (`runsc`)** 用户态内核，叠加 `--network=none`、`--read-only`、`--cap-drop=ALL`、`no-new-privileges`、非 `root` 用户、最小 `seccomp` 与 cgroups/ulimit 配额；多桶 Warm Pool + 孤儿容器自愈 Reaper 将 gVisor 端到端执行延迟从 `1.15s` 压降至 `~110ms`（**10.5x 提速**，`Acquire P50 = 0ms`，强杀重启 `0` 残留）。
+- **去 CLI 执行面（Engine Socket & `kepler-execd`）**：由早期 CLI 调用演进为直连 Docker Engine Unix Socket API 与容器内轻量常驻代理 `kepler-execd`，支持实时流式 `stdout/stderr`、毫秒级进程组强杀及 Session 级有状态容器租约。
+- **Time-Travel Workspace（事件与文件联动快照回滚）**：将 Session Workspace 的双向增量文件快照与会话事件流序号 `seq` 绑定，支持一键把 Agent 对话上下文与沙箱文件系统同时 **Rewind（时光回滚）** 到任意历史步骤重放或分叉排障。
 
-### 模块四：MCP Gateway & Secure Sandbox（工具治理与安全沙箱 — 核心深水区二）
+### 模块四：Reference Harness Kernel, Console & OpenTelemetry（参考内核与全链路观测）
 
-为代码执行和外部工具调用建立可隔离、可审计、可治理的安全边界：
+- **解耦微内核（`Kepler-Harness`）**：将 Model Adapter（含通用 OpenAI-Compatible 容错流式适配与 DeepSeek 预设）、Agent Loop、Tool Dispatcher、HITL 挂起恢复与 Telemetry Hooks 正交解耦。
+- **供应商中立全链路追踪**：全栈遵循 OpenTelemetry 规范，W3C `traceparent` 贯穿 `HTTP/Console -> PG Task -> Connect-RPC -> TS Worker -> MCP _meta -> Go Gateway -> Sandbox Exec`，单条 `trace_id` 即可在 Jaeger（或任意兼容 OTLP 的外部平台如 Langfuse）完整还原火焰图，同时导出 Warm Pool 与网关核心 OTel Metrics。
+- **单端口托管控制台（`web/`）**：内嵌于 `keplerd` 的轻量运维与调试视图，聚焦实时会话审批、Worker 租约/故障接管监控、Warm Pool 水位、工作区快照时间线与网关审计查询。
 
-- **统一 MCP 网关（MCP Gateway）**：
-   - **双传输协议适配**：同时兼容沙箱内运行的本地 `stdio` 模式与远程 `Streamable HTTP / SSE` 模式。
-   - **凭证隔离与代理注入（Credential Isolation）**：业务 API Key 与 OAuth Token 统一托管在网关层，**Agent 与沙箱内部永远无法接触明文密钥**，鉴权后由网关代理注入请求头转发，从根源阻断 Prompt 注入导致的密钥泄露。
-   - **细粒度治理**：提供 Tool/Skill 注册与版本管理、RBAC 权限控制、高危操作拦截（触发 HITL 挂起审批）与全量审计日志。
-- **强隔离沙箱与预热池（Secure Sandbox & Warm Pool）**：
-   - **接口抽象**：定义统一的 `SandboxProvider` 接口（`Acquire` / `Exec` / `SyncWorkspace` / `Release`），解耦底层隔离技术。
-   - **内核级隔离与平台扩展**：首期采用 **Docker + gVisor (`runsc`)**（本地 WSL2 实测落地 `ptrace` 平台，Linux 宿主机可启用 `systrap` 模式），在无需嵌套 KVM 的环境下提供用户态内核隔离，并强制叠加 `--network=none`、`--read-only`、`--cap-drop=ALL` 与 cgroups 资源配额；后续通过同一 `SandboxProvider` 接口接入 **OpenSandbox**（支持 Kubernetes / Firecracker MicroVM 与 pause/resume 生命周期）及 E2B 等云原生沙箱平台。
-   - **预热池优化**：在 Go 侧实现沙箱 Warm Pool（预先维持空闲轻量容器池，按需绑定 Workspace、用完销毁重置），将单次代码执行的冷启动延迟从秒级压低至百毫秒以内。
+---
 
-### 模块五：Agent Control Plane（控制面与异构纳管）
+## 4. 技术选型与架构决策 (Tech Stack & ADRs)
 
-- **统一资产协议**：定义标准的 `Agent Artifact`（声明模型、Prompt、工具依赖、权限策略与运行配置），支持灰度发布、版本回滚与成本限流。
-- **异构纳管（Managed / BYO）**：不仅管理平台原生托管的 Agent，还可通过统一网关与接入协议纳管外部自研框架（BYO Agent），在保留业务创新空间的同时实现统一的权限、观测与治理。
-
-### 模块六：Evaluation & Continuous Evolution（评测与持续进化）
-
-- **供应商中立的全链路可观测**：遵循 **OpenTelemetry GenAI Semantic Conventions**，首期通过 OTLP HTTP 导出至本地 **Jaeger**（`keplerd` 与 `kepler-harness-worker` 强制共享同一 W3C `traceparent` / `trace_id`，贯穿 `Harness Loop -> Runtime Checkpoint -> MCP Gateway -> Sandbox Exec`）；后续 Month-3（Phase 4）按需扩展接入 **Langfuse** 作为可选 LLM 观测与评测后端。
-- **自动化评测与上线 Gate**：支持数据集管理、规则/LLM-as-a-Judge 评估器与回归对比分析，在模型、Prompt 或工具变更前设置自动化质量门禁。
-- **线上闭环**：支持线上流量抽样与 Bad Case 一键回流至评测集，驱动系统持续迭代。
-
-## 4. 技术选型与架构决策 (Tech Stack & ADR)
-
-| **层级 / 模块**                   | **确定选型**                                | **核心决策理由 (Why)**                                                                                           |
-| ----------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| **Infra 底座 (Project B)**      | **Golang**                              | 云原生/Docker/K8s 原生语言，高并发调度、网络代理（MCP Gateway）与分布式状态机开发体验极佳，契合大厂 Infra 技术栈。                                   |
-| **Agent Harness (Project A)** | **TypeScript + Zod**                    | MCP 官方 SDK 第一梯队支持，JSON Schema 校验与流式事件处理丝滑，同时与 Go 底座构成跨语言异构纳管闭环。                                            |
-| **持久化与事件溯源**                  | **PostgreSQL**                          | 强 ACID 保证状态机与幂等键一致性；`JSONB` + Append-only Event 表 + `SKIP LOCKED` 队列即可支撑生产级 Durable Execution，架构极简无重型组件负担。 |
-| **实时事件流**                     | **Redis Streams**（或 PG `LISTEN/NOTIFY`） | 轻量高效，负责 Runtime 向控制面/前端的 SSE 实时状态广播与异步通知。                                                                  |
-| **上下文与记忆层**                   | **OpenViking**（可插拔）                     | 专注语义检索与 L0/L1/L2 分层上下文管理，与 PG 负责的执行态持久化职责正交解耦。                                                             |
-| **安全沙箱**                      | **Docker + gVisor (`runsc`) / OpenSandbox** | 首期采用 Docker + gVisor 提供用户态内核隔离（本地 WSL2 落地 `ptrace` 平台，Linux 宿主机可启用 `systrap`），Month-2 叠加自研 Warm Pool 压低冷启动延迟；Month-3 通过 `SandboxProvider` 接入 **OpenSandbox**，平滑扩展至多租户 K8s / Firecracker MicroVM。 |
-| **跨语言通信协议**                 | **Connect-RPC + protobuf**              | 同时兼容 gRPC 与 HTTP/JSON，Go 与 TypeScript 双端代码生成与流式通信体验一致；`.proto` 契约统一存放在 Kepler 仓库作为唯一事实来源。                           |
-| **前端交互与控制台**               | **Vite + React（双端独立，协议同源）**       | Harness 独立前端聚焦单会话对话（1 对 1）；Kepler 控制台聚焦多 Worker/多 Agent 运维、执行追踪与工具审计（1 对 N）。两者独立部署，共用同一套事件流协议语义。 |
-| **工具协议**                      | **MCP (Model Context Protocol)**        | 行业标准协议；在其之上自建 MCP Gateway 实现凭证隔离、权限校验与审计。                                                                  |
-| **可观测性与评测**                   | **OpenTelemetry (OTLP) + Jaeger（可选 Langfuse）** | 通过 OTel 保持供应商中立；首期已跑通本地 Jaeger 跨语言全链路火焰图，Month-3 可选接入 Langfuse 提供 LLM 专属 Trace 视图与评测集管理。                  |
+| 层级 / 模块 | 确定选型 | 核心决策理由 (Why) |
+| :--- | :--- | :--- |
+| **核心底座 (`Kepler`)** | **Golang** | 云原生与容器运行时原生语言，高并发调度、网络代理（MCP Gateway）、Engine Socket 通信与单二进制分发体验极佳。 |
+| **参考执行内核 (`Kepler-Harness`)** | **TypeScript + Zod** | MCP 官方 SDK 第一梯队生态，流式事件与 Schema 校验自然，同时实战验证跨语言异构 Agent 纳管契约。 |
+| **持久化与分布式队列** | **PostgreSQL 16**（生产）/ **SQLite & Memory**（单机秒起） | 生产环境依托 PG 强 ACID、Append-only `events`、`SKIP LOCKED` 与 `LISTEN/NOTIFY` 一站式支撑高可用 Durable Runtime；轻量模式支持单二进制零依赖开箱即用。 |
+| **安全沙箱与执行面** | **Docker + gVisor (`runsc`) + Warm Pool + `kepler-execd`** | 无需嵌套 KVM 即可提供用户态内核隔离；叠加自研多桶预热池、Reaper 与容器内轻量执行代理兼顾安全性与百毫秒级响应。 |
+| **跨语言与工具协议** | **Connect-RPC (protobuf) + MCP** | `.proto` 单一事实源保证 Go/TS 严格契约；对外暴露标准 MCP Streamable HTTP，让任意第三方 Agent 零改造接入。 |
+| **可观测性** | **OpenTelemetry (OTLP Traces & Metrics) + Jaeger** | 开放标准不绑定单一厂商，既能本地一键看 Jaeger 火焰图，也可零代码改动转发至 Langfuse / Prometheus / Grafana。 |
+| **控制台与调试前端** | **Vite + React（双端独立，协议同源）** | Harness 前端聚焦 1 对 1 对话；Kepler Console 聚焦 1 对 N 运行时治理、审批、沙箱水位与审计。 |
 
 ### 已确认架构决策 (Confirmed ADRs)
 
-1. **Harness 接入方式（Worker Pull + 状态外置）**：采用「**Worker 领任务 + Harness 跑循环 + Go 端存状态**」模式。Harness 保持内核独立，通过插件组合在“独立运行”与“被 Kepler 托管”之间切换；Go Runtime 负责任务队列、租约（Lease / Epoch Fencing）与事件溯源持久化。
-2. **控制/执行面协议**：采用 **Connect-RPC + protobuf** 作为 Go 底座与 TS Harness 的通信协议；用户面采用“提交命令”与“订阅 SSE 事件流（支持 `seq` / `Last-Event-ID` 断线续传）”分离的语义。
-3. **协议定义归属**：所有 `.proto` 定义统一存放在 **Kepler 主仓库**（`proto/kepler/v1/`），Harness 仓库按需生成客户端类型与桩代码，独立运行时不强依赖 Kepler 服务端。
-4. **独立前端与控制台拆分（双端独立，协议同源）**：Harness 前端（`Kepler-Harness/apps/web`）与 Kepler 控制台（`Kepler/web`）均采用 **Vite + React**，但**拆分为两个独立应用、各自在对应仓库独立部署**。Harness 前端聚焦单 Agent 对话视角（1 对 1）；Kepler 控制台聚焦多 Worker/多 Agent 的运行、审批与治理视角（1 对 N），展示 Lease/Epoch、故障接管、沙箱审计与 Trace 等工程态信息。两者不强行共享跨仓库 UI 组件库，而是共享同一套 `SessionEvent` 与 SSE 断线续传协议语义（Kepler 用户面为 Harness 用户面的超集）。
-5. **深水区攻坚优先级**：全链路 Demo 打通后，第二阶段深水区研究明确以 **Durable Runtime（持久化长任务运行时）为主、Secure Sandbox（gVisor + Warm Pool）为辅**。
+1. **ADR-1｜Worker Pull + 状态外置**：采用「Worker 领任务 + Harness 跑循环 + Go 端存状态」模式。Harness 内核零侵入切换独立/托管模式；Go Runtime 统一掌管任务队列、Lease/Epoch 栅栏与事件溯源。
+2. **ADR-2｜命令与事件流读写分离**：内部采用 Connect-RPC + protobuf；用户面采用 REST 提交命令与 SSE 订阅事件流（支持 `seq / Last-Event-ID` 断线续传）分离语义。
+3. **ADR-3｜协议单一事实源**：所有 `.proto` 定义统一维护于 `Kepler` 主仓库（`proto/kepler/v1/`），`Kepler-Harness` 按需生成客户端桩代码。
+4. **ADR-4｜双端前端独立、事件语义同源**：Harness 前端与 Kepler Console 独立构建部署，不强耦合跨仓 UI 组件，共享同一套 `SessionEvent` 与 SSE 续传语义。
+5. **ADR-5｜深水区聚焦执行层**：拒绝堆砌低代码页面或拼盘式业务功能，所有研发预算集中投入 **Durable Runtime**、**MCP Security Gateway** 与 **gVisor Sandbox & Time-Travel Workspace** 三大硬核基础设施模块。
+6. **ADR-6｜横向单层原语边界（正交互操作，拒绝全家桶膨胀）**：Kepler 不内置上下文数据库（如 OpenViking）、RAG 引擎（如 PageIndex）或评测门禁平台（如 Langfuse），也不强绑单一 Agent 框架；所有外部能力一律通过标准 **MCP**（作为受控上游工具）或 **OpenTelemetry OTLP**（作为遥测导出目标）正交组合。
+
+---
 
 ## 5. 本地开发环境与零成本压测方案 (Local Dev & Testing)
 
-本项目专为**单机本地高配环境（WSL2 Linux + 32GB 内存）**进行了轻量化与工程化适配，无需租用昂贵云服务器即可完成全链路开发与高并发压测：
+项目支持在**单机开发环境（Linux / macOS / Windows WSL2）**零云成本完成全链路开发、安全攻防回归与高并发混沌压测：
 
-1. **原生 Docker + gVisor 环境**：在 WSL2 内开启 `systemd`，直接安装原生 `docker-ce` 与 `runsc`（避开 Windows Docker Desktop 的额外虚拟化开销），Windows 侧 `keplerd.exe` 可通过 `KEPLER_DOCKER_CMD="wsl -e docker"` 直接驱动，以极简基础镜像（如 `python:3.12-alpine`）验证沙箱隔离与 Warm Pool 性能。
+1. **原生 Docker + gVisor 沙箱环境**：在 Linux 或开启 `systemd` 的 WSL2 中安装原生 `docker-ce` 与 `runsc`，以轻量镜像（如 `python:3.12-alpine`）实测沙箱隔离、多桶 Warm Pool 与孤儿容器 Reaper。
 2. **按需编排（Docker Compose Profiles）**：
-   - `core` profile（常驻）：PostgreSQL 16，极低资源占用。
-   - `observability` profile（按需）：本地 Jaeger（UI `:16686` + OTLP HTTP `:4318`）。
-   - `cache` profile（Month-2 按需）：Redis 7（支持 `KEPLER_REDIS_PORT` 覆盖，用于跨实例事件流/缓存）。
-   - `memory` profile（Month-3 按需）：按需拉起 OpenViking（以及可选的自托管/Cloud 版 Langfuse）。
-3. **内置 Mock / Replay LLM Server（零成本混沌压测利器）**：
-   - 在测试套件中使用 Go 实现一个兼容 OpenAI HTTP 协议的 **Mock LLM Server**，支持按剧本精准返回 Tool Call、注入网络延迟、模拟 429 限流或返回畸形 JSON。
-   - **工程价值**：以 **0 API 费用**在本地跑通高并发任务压测（如 50+ 并发长任务）、Worker 进程 `kill -9` 混沌测试（验证断点恢复率与工具幂等防重入）以及沙箱预热池吞吐量基准测试。
+   - `core` profile：PostgreSQL 16 状态与审计底座；
+   - `observability` profile：Jaeger（UI `:16686` + OTLP HTTP `:4318`）；
+   - `mockllm` profile：容器化 `kepler-mockllm` 确定性压测与演示服务。
+3. **内置 Mock LLM 混沌与性能压测利器（`cmd/kepler-mockllm`）**：
+   - 原生 Go 实现的 OpenAI 兼容流式服务，支持 YAML 剧本驱动多步 Tool Call，以及按固定随机种子确定性注入延迟、429 限流、断流与畸形 JSON。
+   - **工程价值**：以 **0 API 费用**在本地复现 50+ 并发长任务随机 `kill -9` 混沌容错测试、免 API Key 开源交互式演示，以及沙箱执行面吞吐基准测试。
 
-## 6. 渐进式开发路线图 (Implementation Roadmap)
+---
 
-完整的分阶段演进路线图与当前落地状态已拆分为独立文档维护，详见 **[docs/ROADMAP.md](./ROADMAP.md)**：
+## 6. 渐进式演进路线 (Roadmap Overview)
 
-- **Phase 1: Minimal Harness Kernel & Mock LLM (MVP)** — Harness 微内核、独立/托管双入口与 OTel/Jaeger 已落地；Go Mock LLM Server 规划于 Month-2。
-- **Phase 2: Durable Runtime (核心亮点一)** — PG 事件溯源、Lease/Epoch Fencing、幂等表与双进程 `SIGKILL` 恢复已落地；边界状态机、多实例广播与混沌压测规划于 Month-2。
-- **Phase 3: MCP Gateway & gVisor Sandbox Warm Pool (核心亮点二)** — MCP Gateway、凭证隔离代理、策略审计与 gVisor `runsc` 强隔离已落地；Warm Pool 与上游 MCP 代理/RBAC 规划于 Month-2。
-- **Phase 4: Context/Memory, Control Plane & Eval Gate (闭环完善)** — 控制面 Console 基础三视图已落地；OpenSandbox、OpenViking、Context Engineering、PageIndex RAG、Agent Artifact、Langfuse / Eval Gate 与 Console 2.0 规划于 Month-3。
+完整的历史交付基线与 **未来 7 个月四阶段开发主线** 详见 **[docs/ROADMAP.md](./ROADMAP.md)**：
 
+- **已交付基线（Month-1 & Month-2 W1–W4）**：全链路 MVP（`v0.1.0-month1`）、边界状态机与取消贯通、Go Mock LLM 与通用 OpenAI 适配器、PG `LISTEN/NOTIFY` 多实例水平扩展、gVisor Warm Pool（10.5x 提速）与 Session Workspace 状态机均已落地实测。
+- **Stage 1（第 1 个月）**：收官 Month-2（上游 `stdio`/HTTP MCP 代理、租户 RBAC、安全攻防测试集、50+ 并发 `kill -9` 混沌压测报告 `chaos.md`），发布 `v0.2.0`。
+- **Stage 2（第 2–3 个月）**：打造两项深水区标志性特性 —— **执行面去 CLI 化 + 事件与工作区联动时光回滚（Time-Travel Workspace）**，以及 **第三方 MCP 沙箱化托管 + 域名白名单出网代理**，发布 `v0.3.0`。
+- **Stage 3（第 4–5 个月）**：极致开发者体验与开源破圈 —— 单二进制零依赖秒起、`keplerctl init` 一键接入 Claude Code / Codex / Cursor、免 Key 攻防/容错演示、README 与深度技术长文发布（`v0.4.0` / `v1.0-rc`）。
+- **Stage 4（第 6–7 个月）**：社区真实反馈迭代、与 Langfuse / OpenViking 等正交工具的 5 分钟组合配方（Recipes）及 `v1.0.0` 稳定版收敛。
+- **远期归档探索**：面向大规模强化学习采样的扩展构想已封存归档于 [docs/Agentic-RL-Rollout-Infra.md](./Agentic-RL-Rollout-Infra.md)，不纳入当前主线。
