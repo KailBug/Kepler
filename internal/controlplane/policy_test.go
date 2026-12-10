@@ -253,3 +253,133 @@ upstreams:
 		t.Fatalf("LoadPolicyFile(%s): %v", examplePath, err)
 	}
 }
+
+func TestRBACAndPrincipalAuthentication(t *testing.T) {
+	yamlText := `
+default_effect: allow
+require_auth: true
+
+principals:
+  - token: "tok-ops-sre-1111"
+    tenant: "ops"
+    agent_id: "sre-agent"
+  - token: "tok-acme-ro-2222"
+    tenant: "acme"
+    agent_id: "readonly-analyst"
+  - token: "tok-public-3333"
+    tenant: "public"
+    agent_id: "guest"
+
+rbac:
+  - tenant: "public"
+    agent_id: "*"
+    tool: "*"
+    effect: deny
+    reason: "public tenant locked down"
+  - tenant: "ops"
+    agent_id: "sre-agent"
+    tool: "http_proxy"
+    effect: allow
+    reason: "sre pre-approved"
+  - tenant: "acme"
+    agent_id: "readonly-*"
+    tool: "fs.*"
+    effect: deny
+    reason: "readonly agents cannot access fs tools"
+
+tools:
+  http_proxy:
+    effect: require_approval
+    reason: "default http_proxy requires approval"
+  python_exec:
+    effect: allow
+`
+	p, err := ParsePolicy([]byte(yamlText))
+	if err != nil {
+		t.Fatalf("ParsePolicy: %v", err)
+	}
+	if !p.RequireAuthentication() || !p.HasCredentials() {
+		t.Fatal("expected RequireAuthentication=true and HasCredentials=true")
+	}
+	if len(p.ConfiguredSecretTokens()) != 3 {
+		t.Fatalf("ConfiguredSecretTokens = %v, want 3 tokens", p.ConfiguredSecretTokens())
+	}
+
+	// Token authentication
+	sre, ok := p.AuthenticateToken("tok-ops-sre-1111")
+	if !ok || sre.TenantID != "ops" || sre.AgentID != "sre-agent" {
+		t.Fatalf("AuthenticateToken(sre) = (%+v, %v)", sre, ok)
+	}
+	if _, ok := p.AuthenticateToken("wrong-token"); ok {
+		t.Fatal("expected wrong-token to fail authentication")
+	}
+	if _, ok := p.AuthenticateToken(""); ok {
+		t.Fatal("expected empty token to fail authentication")
+	}
+
+	// RBAC evaluation precedence
+	if d := p.Evaluate(sre, "http_proxy"); d.Effect != EffectAllow {
+		t.Fatalf("sre http_proxy = %+v, want allow (RBAC override)", d)
+	}
+	if d := p.Evaluate(Principal{TenantID: "acme", AgentID: "normal-dev"}, "http_proxy"); d.Effect != EffectRequireApproval {
+		t.Fatalf("acme normal-dev http_proxy = %+v, want require_approval (fallback to tools)", d)
+	}
+	if d := p.Evaluate(Principal{TenantID: "acme", AgentID: "readonly-analyst"}, "fs.write_file"); d.Effect != EffectDeny {
+		t.Fatalf("acme readonly-analyst fs.write_file = %+v, want deny", d)
+	}
+	if d := p.Evaluate(Principal{TenantID: "acme", AgentID: "readonly-analyst"}, "python_exec"); d.Effect != EffectAllow {
+		t.Fatalf("acme readonly-analyst python_exec = %+v, want allow", d)
+	}
+	if d := p.Evaluate(Principal{TenantID: "public", AgentID: "guest"}, "python_exec"); d.Effect != EffectDeny {
+		t.Fatalf("public guest python_exec = %+v, want deny", d)
+	}
+
+	// Validation error cases for principals & rbac
+	badCases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "require_auth without principals",
+			yaml: `require_auth: true`,
+			want: "requires at least one entry in principals",
+		},
+		{
+			name: "principal missing token",
+			yaml: `principals: [{ tenant: "acme", agent_id: "bot" }]`,
+			want: "token is required",
+		},
+		{
+			name: "principal missing both tenant and agent_id",
+			yaml: `principals: [{ token: "tok-1" }]`,
+			want: "at least one of tenant or agent_id is required",
+		},
+		{
+			name: "duplicate principal token",
+			yaml: `
+principals:
+  - { token: "dup", tenant: "a" }
+  - { token: "dup", tenant: "b" }
+`,
+			want: "duplicate token",
+		},
+		{
+			name: "rbac missing tool",
+			yaml: `rbac: [{ tenant: "acme", effect: deny }]`,
+			want: "tool pattern is required",
+		},
+		{
+			name: "rbac invalid effect",
+			yaml: `rbac: [{ tenant: "acme", tool: "*", effect: vanish }]`,
+			want: "unsupported policy effect",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParsePolicy([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ParsePolicy(%s) err = %v, want substring %q", tc.name, err, tc.want)
+			}
+		})
+	}
+}
