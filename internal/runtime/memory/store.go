@@ -572,7 +572,15 @@ func (s *Store) AppendEvents(_ context.Context, sessionID, leaseID string, epoch
 
 	nextSeq := sess.LastSeq
 	staged := make([]runtime.Event, 0, len(events))
+	existing := s.events[sessionID]
 	for _, ev := range events {
+		if ev.ID != "" && ev.Seq > 0 && ev.Seq <= sess.LastSeq {
+			idx := int(ev.Seq - 1)
+			if idx >= 0 && idx < len(existing) && existing[idx].ID == ev.ID && existing[idx].Seq == ev.Seq {
+				continue
+			}
+			return 0, runtime.ErrSeqConflict
+		}
 		nextSeq++
 		if ev.Seq != 0 && ev.Seq != nextSeq {
 			return 0, runtime.ErrSeqConflict
@@ -586,6 +594,9 @@ func (s *Store) AppendEvents(_ context.Context, sessionID, leaseID string, epoch
 		ev.Seq = nextSeq
 		ev.SessionID = sessionID
 		staged = append(staged, ev)
+	}
+	if len(staged) == 0 {
+		return sess.LastSeq, nil
 	}
 	s.events[sessionID] = append(s.events[sessionID], staged...)
 	sess.LastSeq = nextSeq
@@ -698,6 +709,9 @@ func (s *Store) finishTask(taskID, leaseID string, epoch int64, taskStatus, sess
 	task, ok := s.tasks[taskID]
 	if !ok || task.Lease.LeaseID != leaseID || task.Lease.Epoch != epoch {
 		return runtime.ErrStaleEpoch
+	}
+	if task.Status == taskStatus {
+		return nil
 	}
 	if task.Status == runtime.TaskStatusCancelled {
 		return runtime.ErrTaskCancelled
