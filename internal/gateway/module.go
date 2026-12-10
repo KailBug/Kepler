@@ -38,8 +38,9 @@ type ModuleOptions struct {
 	SandboxPoolReapInterval time.Duration             // periodic orphan reaper interval
 	Workspaces              *workspace.Manager        // optional explicit session Workspace Manager override
 	WorkspaceRootDir        string                    // optional root directory for session workspaces
-	ProxyTargets            string                    // optional JSON array of CredentialBinding
-	IdempotencyTTL          time.Duration             // optional override for in_progress lock TTL
+	ProxyTargets            string                                              // optional JSON array of CredentialBinding
+	SessionAgentResolver    func(ctx context.Context, sessionID string) string  // optional authoritative session_id -> agent_id resolver
+	IdempotencyTTL          time.Duration                                       // optional override for in_progress lock TTL
 	ReapInterval            time.Duration             // optional override for hanging lock reaper interval
 }
 
@@ -159,6 +160,9 @@ func (m *Module) Start(ctx context.Context) error {
 	}
 
 	gw := New(store).WithLogger(m.logger)
+	if m.opts.SessionAgentResolver != nil {
+		gw.SetSessionAgentResolver(m.opts.SessionAgentResolver)
+	}
 	policy := m.opts.Policy
 	if policy == nil && strings.TrimSpace(m.opts.PolicyFile) != "" {
 		loaded, err := controlplane.LoadPolicyFile(m.opts.PolicyFile)
