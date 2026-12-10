@@ -70,6 +70,28 @@ func (m *Metrics) AddStreamChunks(n int64) {
 	m.mu.Unlock()
 }
 
+// FaultCounts returns a snapshot copy of injected fault counts keyed by fault type.
+func (m *Metrics) FaultCounts() map[string]int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]int64, len(m.faults))
+	for k, v := range m.faults {
+		out[k] = v
+	}
+	return out
+}
+
+// TotalRequests returns the total number of chat completion requests handled.
+func (m *Metrics) TotalRequests() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var total int64
+	for _, v := range m.requests {
+		total += v
+	}
+	return total
+}
+
 // RenderPrometheus renders metrics in Prometheus text exposition format (0.0.4).
 func (m *Metrics) RenderPrometheus() string {
 	m.mu.Lock()
