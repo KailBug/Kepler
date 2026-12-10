@@ -122,7 +122,8 @@ func (g *Gateway) MCPHandler() http.Handler {
 			writeRPCResult(w, req.ID, map[string]any{})
 
 		case "tools/list":
-			tools := g.ListTools()
+			reqCtx := telemetry.ExtractHTTPHeaders(r.Context(), r.Header)
+			tools := g.ListToolsContext(reqCtx)
 			wireTools := make([]map[string]any, len(tools))
 			for i, t := range tools {
 				item := map[string]any{
@@ -220,8 +221,8 @@ func (g *Gateway) MCPHandler() http.Handler {
 
 // ToolsHandler returns an http.Handler serving GET /api/v1/tools for Console visibility.
 func (g *Gateway) ToolsHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		tools := g.ListTools()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tools := g.ListToolsContext(r.Context())
 		if tools == nil {
 			tools = []ToolMetadata{}
 		}
