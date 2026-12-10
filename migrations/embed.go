@@ -27,7 +27,12 @@ var TaskRetrySQL string
 //go:embed 005_workspace.sql
 var WorkspaceSQL string
 
+// RBACAuditSQL adds tenant_id and agent_id principal columns and indexes to tool_audit_logs.
+//
+//go:embed 006_rbac_audit.sql
+var RBACAuditSQL string
+
 // All returns all embedded SQL migrations in execution order.
 func All() []string {
-	return []string{InitSQL, GatewaySQL, TraceSQL, TaskRetrySQL, WorkspaceSQL}
+	return []string{InitSQL, GatewaySQL, TraceSQL, TaskRetrySQL, WorkspaceSQL, RBACAuditSQL}
 }
