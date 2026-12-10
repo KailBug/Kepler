@@ -3,9 +3,42 @@
 
 default_effect: allow
 
+# Optional upstream MCP servers aggregated by Kepler Gateway.
+# Tools discovered from an upstream are exposed under the "<upstream>.<tool>" namespace
+# (for example: "docs.search" or "fs.read_file") and inherit policy, idempotency,
+# secret redaction, audit logging, and W3C traceparent propagation.
+upstreams:
+  - name: docs
+    transport: http
+    url: "http://127.0.0.1:9090/mcp"
+    headers:
+      Authorization: "Bearer replace-with-upstream-token"
+    timeout: 15s
+    disabled: true
+
+  - name: fs
+    transport: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+    env:
+      NODE_ENV: "production"
+    timeout: 15s
+    sandbox: false
+    disabled: true
+
 tools:
   python_exec:
     effect: allow
   http_proxy:
     effect: require_approval
     reason: "Calling external controlled services (with gateway credential injection) requires human approval"
+  docs.*:
+    effect: allow
+  fs.*:
+    effect: allow
+  fs.write_file:
+    effect: require_approval
+    reason: "Writing files through the upstream filesystem MCP server requires human approval"
+  fs.delete_file:
+    effect: deny
+    reason: "Deleting files through the upstream filesystem MCP server is prohibited"
