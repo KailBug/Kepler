@@ -3,9 +3,40 @@
 
 default_effect: allow
 
+# Optional caller authentication mode.
+# When require_auth is true, callers MUST supply a valid Authorization: Bearer <token>
+# (or X-Kepler-Token) matching an entry in `principals`, and header/_meta identity spoofing is ignored.
+require_auth: false
+# principals:
+#   - token: "kp_tok_ops_sre"
+#     tenant: "ops"
+#     agent_id: "sre-agent"
+#   - token: "kp_tok_public_guest"
+#     tenant: "public"
+#     agent_id: "guest-agent"
+
+# Fine-grained RBAC rules evaluated in declaration order (tenant x agent_id x tool)
+# BEFORE falling back to global `tools:` and `default_effect`.
+rbac:
+  - tenant: "public"
+    agent_id: "*"
+    tool: "http_proxy"
+    effect: deny
+    reason: "Public tenant agents are prohibited from calling credentialed http_proxy"
+  - tenant: "*"
+    agent_id: "readonly-*"
+    tool: "fs.write_file"
+    effect: deny
+    reason: "Read-only agents cannot write files"
+  - tenant: "ops"
+    agent_id: "sre-agent"
+    tool: "http_proxy"
+    effect: allow
+    reason: "Pre-authorized SRE agent may invoke http_proxy without manual approval"
+
 # Optional upstream MCP servers aggregated by Kepler Gateway.
 # Tools discovered from an upstream are exposed under the "<upstream>.<tool>" namespace
-# (for example: "docs.search" or "fs.read_file") and inherit policy, idempotency,
+# (for example: "docs.search" or "fs.read_file") and inherit policy, RBAC, idempotency,
 # secret redaction, audit logging, and W3C traceparent propagation.
 upstreams:
   - name: docs
