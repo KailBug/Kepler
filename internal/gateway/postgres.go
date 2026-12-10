@@ -49,7 +49,7 @@ func (s *PostgresStore) LeaseTTL() time.Duration {
 }
 
 func (s *PostgresStore) Migrate(ctx context.Context) error {
-	for _, sql := range []string{migrations.GatewaySQL, migrations.TaskRetrySQL} {
+	for _, sql := range []string{migrations.GatewaySQL, migrations.TaskRetrySQL, migrations.RBACAuditSQL} {
 		if _, err := s.pool.Exec(ctx, sql); err != nil {
 			return err
 		}
@@ -212,10 +212,10 @@ func (s *PostgresStore) RecordAudit(ctx context.Context, entry AuditEntry) error
 	}
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO tool_audit_logs (
-			id, session_id, turn_id, tool_call_id, idempotency_key,
+			id, tenant_id, agent_id, session_id, turn_id, tool_call_id, idempotency_key,
 			tool_name, arguments, status, output_preview, error, duration_ms, created_at_ms
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-	`, entry.ID, entry.SessionID, entry.TurnID, entry.ToolCallID, entry.IdempotencyKey,
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+	`, entry.ID, entry.TenantID, entry.AgentID, entry.SessionID, entry.TurnID, entry.ToolCallID, entry.IdempotencyKey,
 		entry.ToolName, args, entry.Status, entry.OutputPreview, entry.Error, entry.DurationMs, entry.CreatedAtMs)
 	return err
 }
@@ -229,6 +229,14 @@ func (s *PostgresStore) ListAuditLogs(ctx context.Context, filter AuditFilter) (
 		clauses []string
 		args    []any
 	)
+	if filter.TenantID != "" {
+		args = append(args, filter.TenantID)
+		clauses = append(clauses, fmt.Sprintf("tenant_id = $%d", len(args)))
+	}
+	if filter.AgentID != "" {
+		args = append(args, filter.AgentID)
+		clauses = append(clauses, fmt.Sprintf("agent_id = $%d", len(args)))
+	}
 	if filter.SessionID != "" {
 		args = append(args, filter.SessionID)
 		clauses = append(clauses, fmt.Sprintf("session_id = $%d", len(args)))
@@ -243,7 +251,7 @@ func (s *PostgresStore) ListAuditLogs(ctx context.Context, filter AuditFilter) (
 	}
 	args = append(args, limit)
 	query := fmt.Sprintf(`
-		SELECT id, session_id, turn_id, tool_call_id, idempotency_key,
+		SELECT id, tenant_id, agent_id, session_id, turn_id, tool_call_id, idempotency_key,
 		       tool_name, arguments, status, output_preview, error, duration_ms, created_at_ms
 		FROM tool_audit_logs %s
 		ORDER BY created_at_ms DESC, id DESC
@@ -260,7 +268,7 @@ func (s *PostgresStore) ListAuditLogs(ctx context.Context, filter AuditFilter) (
 	for rows.Next() {
 		var e AuditEntry
 		if err := rows.Scan(
-			&e.ID, &e.SessionID, &e.TurnID, &e.ToolCallID, &e.IdempotencyKey,
+			&e.ID, &e.TenantID, &e.AgentID, &e.SessionID, &e.TurnID, &e.ToolCallID, &e.IdempotencyKey,
 			&e.ToolName, &e.Arguments, &e.Status, &e.OutputPreview, &e.Error, &e.DurationMs, &e.CreatedAtMs,
 		); err != nil {
 			return nil, err
