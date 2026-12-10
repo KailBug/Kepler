@@ -3,9 +3,11 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,12 +20,18 @@ import (
 
 const maxAuditPreviewBytes = 1024
 
-// Gateway coordinates tool registration, policy enforcement, secret redaction, idempotency, and audit logging.
+// Gateway coordinates tool registration, upstream MCP aggregation, policy enforcement,
+// secret redaction, idempotency, and audit logging.
 type Gateway struct {
 	store         Store
 	renewInterval time.Duration
+	logger        *slog.Logger
+
 	mu            sync.RWMutex
 	tools         map[string]Tool
+	upstreams     map[string]Upstream
+	upstreamOrder []string
+	upstreamCache map[string][]ToolMetadata
 	secrets       []string
 	policy        controlplane.PolicyEngine
 }
@@ -43,8 +51,21 @@ func New(store Store) *Gateway {
 	return &Gateway{
 		store:         store,
 		renewInterval: renewInterval,
+		logger:        slog.Default(),
 		tools:         make(map[string]Tool),
+		upstreams:     make(map[string]Upstream),
+		upstreamCache: make(map[string][]ToolMetadata),
 	}
+}
+
+// WithLogger sets the structured logger used by the Gateway and upstream proxies.
+func (g *Gateway) WithLogger(logger *slog.Logger) *Gateway {
+	if logger != nil {
+		g.mu.Lock()
+		g.logger = logger
+		g.mu.Unlock()
+	}
+	return g
 }
 
 // WithRenewInterval overrides the active tool execution lock renewal interval (useful in tests).
@@ -53,6 +74,26 @@ func (g *Gateway) WithRenewInterval(d time.Duration) *Gateway {
 		g.renewInterval = d
 	}
 	return g
+}
+
+// Close shuts down all registered upstream MCP proxies cleanly.
+func (g *Gateway) Close(ctx context.Context) error {
+	g.mu.RLock()
+	list := make([]Upstream, 0, len(g.upstreamOrder))
+	for _, name := range g.upstreamOrder {
+		if u, ok := g.upstreams[name]; ok {
+			list = append(list, u)
+		}
+	}
+	g.mu.RUnlock()
+
+	var errs []error
+	for _, u := range list {
+		if err := u.Close(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("close upstream %q: %w", u.Name(), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // ReapExpiredIdempotency deletes hanging in_progress idempotency locks whose lease has expired.
@@ -160,7 +201,7 @@ func (g *Gateway) snapshotSecrets() []string {
 	return append([]string(nil), g.secrets...)
 }
 
-// Register adds a tool to the gateway. Duplicate names are rejected.
+// Register adds a local tool to the gateway. Duplicate names are rejected.
 func (g *Gateway) Register(tool Tool) error {
 	if tool.Metadata.Name == "" {
 		return fmt.Errorf("tool name is required")
@@ -180,31 +221,101 @@ func (g *Gateway) Register(tool Tool) error {
 	return nil
 }
 
-// ListTools returns registered tool metadata sorted alphabetically by name,
+// RegisterUpstream attaches an external MCP upstream server whose tools will be exposed
+// under "<upstream.Name()>.<tool>". Duplicate upstream names are rejected.
+func (g *Gateway) RegisterUpstream(u Upstream) error {
+	if u == nil {
+		return errors.New("upstream is required")
+	}
+	name := strings.TrimSpace(u.Name())
+	if _, _, ok := controlplane.SplitNamespacedTool(name + ".probe"); !ok {
+		return fmt.Errorf("invalid upstream name %q", name)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, exists := g.upstreams[name]; exists {
+		return fmt.Errorf("upstream %q already registered", name)
+	}
+	g.upstreams[name] = u
+	g.upstreamOrder = append(g.upstreamOrder, name)
+	return nil
+}
+
+// ListTools returns registered local and upstream tool metadata sorted alphabetically by name,
 // enriched with the active governance policy decision.
 func (g *Gateway) ListTools() []ToolMetadata {
+	return g.ListToolsContext(context.Background())
+}
+
+// ListToolsContext returns registered local and upstream tool metadata using ctx for upstream queries.
+// If an upstream transiently fails, the gateway logs a warning and falls back to its last cached tool list
+// so healthy local and sibling upstream tools remain available.
+func (g *Gateway) ListToolsContext(ctx context.Context) []ToolMetadata {
 	g.mu.RLock()
 	policy := g.policy
-	out := make([]ToolMetadata, 0, len(g.tools))
+	logger := g.logger
+	localTools := make([]ToolMetadata, 0, len(g.tools))
 	for _, t := range g.tools {
-		meta := t.Metadata
-		if policy != nil {
-			dec := policy.EvaluateTool(meta.Name)
-			meta.PolicyEffect = dec.Effect
-			meta.PolicyReason = dec.Reason
-			if dec.Effect == controlplane.EffectRequireApproval {
-				meta.RequireApproval = true
-			}
-		} else if meta.RequireApproval {
-			meta.PolicyEffect = controlplane.EffectRequireApproval
-		} else {
-			meta.PolicyEffect = controlplane.EffectAllow
+		localTools = append(localTools, t.Metadata)
+	}
+	upstreams := make([]Upstream, 0, len(g.upstreamOrder))
+	for _, name := range g.upstreamOrder {
+		if u, ok := g.upstreams[name]; ok {
+			upstreams = append(upstreams, u)
 		}
-		out = append(out, meta)
 	}
 	g.mu.RUnlock()
+
+	out := make([]ToolMetadata, 0, len(localTools))
+	for _, meta := range localTools {
+		out = append(out, applyPolicyToMetadata(meta, policy))
+	}
+
+	for _, u := range upstreams {
+		remoteList, err := u.ListTools(ctx)
+		if err != nil {
+			if logger != nil {
+				logger.Warn("failed to list tools from upstream mcp server", "upstream", u.Name(), "error", err)
+			}
+			g.mu.RLock()
+			cached := append([]ToolMetadata(nil), g.upstreamCache[u.Name()]...)
+			g.mu.RUnlock()
+			remoteList = cached
+		} else {
+			cachedCopy := make([]ToolMetadata, len(remoteList))
+			copy(cachedCopy, remoteList)
+			g.mu.Lock()
+			g.upstreamCache[u.Name()] = cachedCopy
+			g.mu.Unlock()
+		}
+
+		for _, remoteMeta := range remoteList {
+			namespaced := remoteMeta
+			namespaced.Name = controlplane.NamespaceTool(u.Name(), remoteMeta.Name)
+			out = append(out, applyPolicyToMetadata(namespaced, policy))
+		}
+	}
+
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+func applyPolicyToMetadata(meta ToolMetadata, policy controlplane.PolicyEngine) ToolMetadata {
+	if policy != nil {
+		dec := policy.EvaluateTool(meta.Name)
+		meta.PolicyEffect = dec.Effect
+		if dec.Reason != "" {
+			meta.PolicyReason = dec.Reason
+		}
+		if dec.Effect == controlplane.EffectRequireApproval {
+			meta.RequireApproval = true
+		}
+	} else if meta.RequireApproval {
+		meta.PolicyEffect = controlplane.EffectRequireApproval
+	} else {
+		meta.PolicyEffect = controlplane.EffectAllow
+	}
+	return meta
 }
 
 // ListAuditLogs queries persisted audit records.
@@ -212,7 +323,30 @@ func (g *Gateway) ListAuditLogs(ctx context.Context, filter AuditFilter) ([]Audi
 	return g.store.ListAuditLogs(ctx, filter)
 }
 
-// CallTool executes a registered tool with idempotency protection, secret redaction, and audit logging.
+func (g *Gateway) resolveToolHandler(toolName string) (ToolHandler, bool) {
+	g.mu.RLock()
+	if tool, ok := g.tools[toolName]; ok {
+		g.mu.RUnlock()
+		return tool.Handler, true
+	}
+	var upstream Upstream
+	var remoteTool string
+	if uName, rTool, ok := controlplane.SplitNamespacedTool(toolName); ok {
+		upstream = g.upstreams[uName]
+		remoteTool = rTool
+	}
+	g.mu.RUnlock()
+
+	if upstream == nil || remoteTool == "" {
+		return nil, false
+	}
+	return func(ctx context.Context, call CallContext, args json.RawMessage) (CallResult, error) {
+		return upstream.CallTool(ctx, remoteTool, call, args)
+	}, true
+}
+
+// CallTool executes a registered local or upstream tool with policy enforcement,
+// idempotency protection, secret redaction, W3C traceparent spans, and audit logging.
 func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContext, args json.RawMessage) (CallResult, error) {
 	ctx, span := telemetry.Tracer("kepler.gateway").Start(ctx, "kepler.gateway.tool_call")
 	defer span.End()
@@ -230,9 +364,7 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 		args = json.RawMessage(`{}`)
 	}
 
-	g.mu.RLock()
-	tool, ok := g.tools[toolName]
-	g.mu.RUnlock()
+	handler, ok := g.resolveToolHandler(toolName)
 	if !ok {
 		err := fmt.Errorf("%w: %s", ErrToolNotFound, toolName)
 		span.RecordError(err)
@@ -304,8 +436,8 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 		}
 	}
 
-	// 2. Execute tool handler
-	res, execErr := tool.Handler(ctx, call, args)
+	// 2. Execute local or upstream tool handler
+	res, execErr := handler(ctx, call, args)
 	if stopRenew != nil {
 		stopRenew()
 	}
@@ -332,6 +464,9 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 			DurationMs:     durationMs,
 			CreatedAtMs:    time.Now().UnixMilli(),
 		})
+		if errors.Is(execErr, ErrToolNotFound) {
+			return CallResult{}, fmt.Errorf("%w: %s", ErrToolNotFound, errMsg)
+		}
 		return CallResult{}, fmt.Errorf("%s", errMsg)
 	}
 
