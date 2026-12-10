@@ -37,10 +37,11 @@ func (s *PostgresStore) WithClock(fn func() time.Time) *PostgresStore {
 	return s
 }
 
-// Migrate applies migrations/005_workspace.sql idempotently.
+// Migrate applies migrations/005_workspace.sql idempotently via schema_migrations.
 func (s *PostgresStore) Migrate(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, migrations.WorkspaceSQL)
-	return err
+	return migrations.Apply(ctx, s.pool, []migrations.Migration{
+		{Version: "005_workspace", SQL: migrations.WorkspaceSQL},
+	})
 }
 
 func (s *PostgresStore) Create(ctx context.Context, ws Workspace) (Workspace, error) {
