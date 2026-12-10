@@ -197,6 +197,7 @@ func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api
 		SandboxPoolReapInterval: cfg.SandboxPoolReapInterval,
 		WorkspaceRootDir:        cfg.WorkspaceDir,
 		ProxyTargets:            cfg.ProxyTargets,
+		IdempotencyTTL:          cfg.IdempotencyTTL,
 		SessionAgentResolver:    rt.ResolveSessionAgent,
 	})
 	srv.SetSandboxPoolStatsProvider(func() any {
