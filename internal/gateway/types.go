@@ -13,6 +13,7 @@ var (
 	ErrToolAlreadyRegistered = errors.New("tool already registered")
 	ErrIdempotencyInProgress = errors.New("idempotent tool call is already in progress")
 	ErrIdempotencyStaleEpoch = errors.New("stale lease epoch for idempotent tool call")
+	ErrUnauthorized          = errors.New("unauthorized caller")
 )
 
 const (
@@ -33,8 +34,10 @@ type ToolMetadata struct {
 	PolicyReason    string          `json:"policyReason,omitempty"`
 }
 
-// CallContext carries governance, tracing, and idempotency context into tool handlers.
+// CallContext carries governance, identity, tracing, and idempotency context into tool handlers.
 type CallContext struct {
+	TenantID       string
+	AgentID        string
 	SessionID      string
 	TurnID         string
 	ToolCallID     string
@@ -60,6 +63,8 @@ type Tool struct {
 // AuditEntry records every tool invocation passing through the MCP Gateway.
 type AuditEntry struct {
 	ID             string          `json:"id"`
+	TenantID       string          `json:"tenantId,omitempty"`
+	AgentID        string          `json:"agentId,omitempty"`
 	SessionID      string          `json:"sessionId,omitempty"`
 	TurnID         string          `json:"turnId,omitempty"`
 	ToolCallID     string          `json:"toolCallId,omitempty"`
@@ -75,6 +80,8 @@ type AuditEntry struct {
 
 // AuditFilter controls audit log listing queries.
 type AuditFilter struct {
+	TenantID  string
+	AgentID   string
 	SessionID string
 	ToolName  string
 	Limit     int
