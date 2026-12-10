@@ -131,6 +131,12 @@ func buildMCPCallToolParams(remoteTool string, call CallContext, args json.RawMe
 	if call.IdempotencyKey != "" {
 		meta["idempotencyKey"] = call.IdempotencyKey
 	}
+	if call.TenantID != "" {
+		meta["tenant"] = call.TenantID
+	}
+	if call.AgentID != "" {
+		meta["agentId"] = call.AgentID
+	}
 	if call.SessionID != "" {
 		meta["sessionId"] = call.SessionID
 	}
