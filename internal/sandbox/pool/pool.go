@@ -611,6 +611,15 @@ func (p *Provider) SyncWorkspace(ctx context.Context, lease sandbox.Lease, hostD
 	return p.inner.SyncWorkspace(ctx, lease, hostDir)
 }
 
+// StartInteractive delegates interactive stdio execution to the underlying Provider when supported.
+func (p *Provider) StartInteractive(ctx context.Context, lease sandbox.Lease, req sandbox.ExecRequest) (sandbox.InteractiveSession, error) {
+	ie, ok := p.inner.(sandbox.InteractiveExecutor)
+	if !ok {
+		return nil, errors.New("underlying sandbox provider does not support interactive execution")
+	}
+	return ie.StartInteractive(ctx, lease, req)
+}
+
 // Release always destroys the sandbox instance (never returns a used container to the pool)
 // and triggers asynchronous replenishment of its Spec bucket.
 // Repeated Release calls for the same lease are idempotent.
