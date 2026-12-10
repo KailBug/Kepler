@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,14 +76,50 @@ func effectiveMaxAttempts(n int) int {
 
 func (s *Store) nowMs() int64 { return s.now().UnixMilli() }
 
-// Migrate applies the embedded runtime schemas idempotently.
-func (s *Store) Migrate(ctx context.Context) error {
-	for _, sql := range []string{migrations.InitSQL, migrations.TraceSQL, migrations.TaskRetrySQL} {
-		if _, err := s.pool.Exec(ctx, sql); err != nil {
+const maxTransientPGRetries = 4
+
+func isTransientPGConnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "57p01") ||
+		strings.Contains(msg, "57p02") ||
+		strings.Contains(msg, "57p03") ||
+		strings.Contains(msg, "terminating connection") ||
+		strings.Contains(msg, "conn closed") ||
+		strings.Contains(msg, "connection closed") ||
+		strings.Contains(msg, "unexpected eof") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "wsarecv") ||
+		strings.Contains(msg, "wsasend") ||
+		strings.Contains(msg, "sqlstate 08")
+}
+
+func retryPG(ctx context.Context, fn func() error) error {
+	var err error
+	for attempt := 0; attempt < maxTransientPGRetries; attempt++ {
+		err = fn()
+		if err == nil || !isTransientPGConnError(err) || ctx.Err() != nil {
 			return err
 		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * 25 * time.Millisecond):
+		}
 	}
-	return nil
+	return err
+}
+
+// Migrate applies the embedded runtime schemas idempotently via schema_migrations.
+func (s *Store) Migrate(ctx context.Context) error {
+	return migrations.Apply(ctx, s.pool, []migrations.Migration{
+		{Version: "001_init", SQL: migrations.InitSQL},
+		{Version: "003_trace", SQL: migrations.TraceSQL},
+		{Version: "004_task_retry:runtime", SQL: migrations.TaskRetrySQL},
+	})
 }
 
 func (s *Store) RegisterWorker(ctx context.Context, reg runtime.WorkerRegistration) error {
@@ -90,56 +127,64 @@ func (s *Store) RegisterWorker(ctx context.Context, reg runtime.WorkerRegistrati
 	if err != nil {
 		return err
 	}
-	now := s.nowMs()
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO workers (id, runtime, version, capabilities, active_tasks, last_heartbeat_ms, created_at_ms)
-		VALUES ($1, $2, $3, $4, 0, $5, $5)
-		ON CONFLICT (id) DO UPDATE SET
-			runtime = EXCLUDED.runtime,
-			version = EXCLUDED.version,
-			capabilities = EXCLUDED.capabilities,
-			last_heartbeat_ms = EXCLUDED.last_heartbeat_ms
-	`, reg.WorkerID, reg.Runtime, reg.Version, caps, now)
-	return err
+	return retryPG(ctx, func() error {
+		now := s.nowMs()
+		_, err := s.pool.Exec(ctx, `
+			INSERT INTO workers (id, runtime, version, capabilities, active_tasks, last_heartbeat_ms, created_at_ms)
+			VALUES ($1, $2, $3, $4, 0, $5, $5)
+			ON CONFLICT (id) DO UPDATE SET
+				runtime = EXCLUDED.runtime,
+				version = EXCLUDED.version,
+				capabilities = EXCLUDED.capabilities,
+				last_heartbeat_ms = EXCLUDED.last_heartbeat_ms
+		`, reg.WorkerID, reg.Runtime, reg.Version, caps, now)
+		return err
+	})
 }
 
 func (s *Store) HeartbeatWorker(ctx context.Context, workerID string, activeTasks int32) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE workers SET active_tasks = $1, last_heartbeat_ms = $2 WHERE id = $3
-	`, activeTasks, s.nowMs(), workerID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return runtime.ErrNotFound
-	}
-	return nil
+	return retryPG(ctx, func() error {
+		tag, err := s.pool.Exec(ctx, `
+			UPDATE workers SET active_tasks = $1, last_heartbeat_ms = $2 WHERE id = $3
+		`, activeTasks, s.nowMs(), workerID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return runtime.ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (s *Store) ListWorkers(ctx context.Context) ([]runtime.WorkerInfo, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, runtime, version, capabilities, active_tasks, last_heartbeat_ms, created_at_ms
-		FROM workers
-		ORDER BY last_heartbeat_ms DESC, id ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	var out []runtime.WorkerInfo
-	for rows.Next() {
-		var (
-			w       runtime.WorkerInfo
-			rawCaps []byte
-		)
-		if err := rows.Scan(&w.ID, &w.Runtime, &w.Version, &rawCaps, &w.ActiveTasks, &w.LastHeartbeatMs, &w.CreatedAtMs); err != nil {
-			return nil, err
+	err := retryPG(ctx, func() error {
+		out = nil
+		rows, err := s.pool.Query(ctx, `
+			SELECT id, runtime, version, capabilities, active_tasks, last_heartbeat_ms, created_at_ms
+			FROM workers
+			ORDER BY last_heartbeat_ms DESC, id ASC
+		`)
+		if err != nil {
+			return err
 		}
-		_ = json.Unmarshal(rawCaps, &w.Capabilities)
-		out = append(out, w)
-	}
-	return out, rows.Err()
+		defer rows.Close()
+
+		for rows.Next() {
+			var (
+				w       runtime.WorkerInfo
+				rawCaps []byte
+			)
+			if err := rows.Scan(&w.ID, &w.Runtime, &w.Version, &rawCaps, &w.ActiveTasks, &w.LastHeartbeatMs, &w.CreatedAtMs); err != nil {
+				return err
+			}
+			_ = json.Unmarshal(rawCaps, &w.Capabilities)
+			out = append(out, w)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 func (s *Store) CreateSession(ctx context.Context, agentID string) (runtime.Session, error) {
@@ -151,10 +196,14 @@ func (s *Store) CreateSession(ctx context.Context, agentID string) (runtime.Sess
 		CreatedAtMs: now,
 		UpdatedAtMs: now,
 	}
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO sessions (id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, created_at_ms, updated_at_ms)
-		VALUES ($1, $2, '', $3, 0, '', 0, $4, $4)
-	`, sess.ID, sess.AgentID, sess.Status, now)
+	err := retryPG(ctx, func() error {
+		_, err := s.pool.Exec(ctx, `
+			INSERT INTO sessions (id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, created_at_ms, updated_at_ms)
+			VALUES ($1, $2, '', $3, 0, '', 0, $4, $4)
+			ON CONFLICT (id) DO NOTHING
+		`, sess.ID, sess.AgentID, sess.Status, now)
+		return err
+	})
 	if err != nil {
 		return runtime.Session{}, err
 	}
@@ -165,58 +214,68 @@ func (s *Store) ListSessions(ctx context.Context, agentID string, limit int) ([]
 	if limit <= 0 {
 		limit = 100
 	}
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if agentID != "" {
-		rows, err = s.pool.Query(ctx, `
-			SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, last_trace_id, created_at_ms, updated_at_ms
-			FROM sessions WHERE agent_id = $1
-			ORDER BY updated_at_ms DESC, id DESC LIMIT $2
-		`, agentID, limit)
-	} else {
-		rows, err = s.pool.Query(ctx, `
-			SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, last_trace_id, created_at_ms, updated_at_ms
-			FROM sessions
-			ORDER BY updated_at_ms DESC, id DESC LIMIT $1
-		`, limit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	var out []runtime.Session
-	for rows.Next() {
-		var sess runtime.Session
-		if err := rows.Scan(
-			&sess.ID, &sess.AgentID, &sess.Title, &sess.Status, &sess.LastSeq,
-			&sess.ActiveWorkerID, &sess.LeaseEpoch, &sess.LastTraceID, &sess.CreatedAtMs, &sess.UpdatedAtMs,
-		); err != nil {
-			return nil, err
+	err := retryPG(ctx, func() error {
+		out = nil
+		var (
+			rows pgx.Rows
+			err  error
+		)
+		if agentID != "" {
+			rows, err = s.pool.Query(ctx, `
+				SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, last_trace_id, created_at_ms, updated_at_ms
+				FROM sessions WHERE agent_id = $1
+				ORDER BY updated_at_ms DESC, id DESC LIMIT $2
+			`, agentID, limit)
+		} else {
+			rows, err = s.pool.Query(ctx, `
+				SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, last_trace_id, created_at_ms, updated_at_ms
+				FROM sessions
+				ORDER BY updated_at_ms DESC, id DESC LIMIT $1
+			`, limit)
 		}
-		out = append(out, sess)
-	}
-	return out, rows.Err()
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var sess runtime.Session
+			if err := rows.Scan(
+				&sess.ID, &sess.AgentID, &sess.Title, &sess.Status, &sess.LastSeq,
+				&sess.ActiveWorkerID, &sess.LeaseEpoch, &sess.LastTraceID, &sess.CreatedAtMs, &sess.UpdatedAtMs,
+			); err != nil {
+				return err
+			}
+			out = append(out, sess)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 func (s *Store) GetSession(ctx context.Context, sessionID string) (runtime.Session, []runtime.Event, error) {
-	var sess runtime.Session
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, last_trace_id, created_at_ms, updated_at_ms
-		FROM sessions WHERE id = $1
-	`, sessionID).Scan(
-		&sess.ID, &sess.AgentID, &sess.Title, &sess.Status, &sess.LastSeq,
-		&sess.ActiveWorkerID, &sess.LeaseEpoch, &sess.LastTraceID, &sess.CreatedAtMs, &sess.UpdatedAtMs,
+	var (
+		sess runtime.Session
+		evs  []runtime.Event
 	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return runtime.Session{}, nil, runtime.ErrNotFound
-	}
-	if err != nil {
-		return runtime.Session{}, nil, err
-	}
-	evs, err := s.ListEvents(ctx, sessionID, 0)
+	err := retryPG(ctx, func() error {
+		err := s.pool.QueryRow(ctx, `
+			SELECT id, agent_id, title, status, last_seq, active_worker_id, lease_epoch, last_trace_id, created_at_ms, updated_at_ms
+			FROM sessions WHERE id = $1
+		`, sessionID).Scan(
+			&sess.ID, &sess.AgentID, &sess.Title, &sess.Status, &sess.LastSeq,
+			&sess.ActiveWorkerID, &sess.LeaseEpoch, &sess.LastTraceID, &sess.CreatedAtMs, &sess.UpdatedAtMs,
+		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return runtime.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		evs, err = queryEvents(ctx, s.pool, sessionID, 0)
+		return err
+	})
 	if err != nil {
 		return runtime.Session{}, nil, err
 	}
@@ -225,21 +284,24 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (runtime.Sessi
 
 func (s *Store) GetTask(ctx context.Context, taskID string) (runtime.Task, error) {
 	var task runtime.Task
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, session_id, turn_id, agent_id, status, worker_id,
-		       lease_id, lease_epoch, lease_expires_at_ms,
-		       attempts, max_attempts, last_error_at_ms, cancel_requested_at_ms,
-		       traceparent, error, created_at_ms, updated_at_ms
-		FROM tasks WHERE id = $1
-	`, taskID).Scan(
-		&task.ID, &task.SessionID, &task.TurnID, &task.AgentID, &task.Status, &task.WorkerID,
-		&task.Lease.LeaseID, &task.Lease.Epoch, &task.Lease.ExpiresAtMs,
-		&task.Attempts, &task.MaxAttempts, &task.LastErrorAtMs, &task.CancelRequestedAtMs,
-		&task.Traceparent, &task.Error, &task.CreatedAtMs, &task.UpdatedAtMs,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return runtime.Task{}, runtime.ErrNotFound
-	}
+	err := retryPG(ctx, func() error {
+		err := s.pool.QueryRow(ctx, `
+			SELECT id, session_id, turn_id, agent_id, status, worker_id,
+			       lease_id, lease_epoch, lease_expires_at_ms,
+			       attempts, max_attempts, last_error_at_ms, cancel_requested_at_ms,
+			       traceparent, error, created_at_ms, updated_at_ms
+			FROM tasks WHERE id = $1
+		`, taskID).Scan(
+			&task.ID, &task.SessionID, &task.TurnID, &task.AgentID, &task.Status, &task.WorkerID,
+			&task.Lease.LeaseID, &task.Lease.Epoch, &task.Lease.ExpiresAtMs,
+			&task.Attempts, &task.MaxAttempts, &task.LastErrorAtMs, &task.CancelRequestedAtMs,
+			&task.Traceparent, &task.Error, &task.CreatedAtMs, &task.UpdatedAtMs,
+		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return runtime.ErrNotFound
+		}
+		return err
+	})
 	if err != nil {
 		return runtime.Task{}, err
 	}
@@ -248,102 +310,123 @@ func (s *Store) GetTask(ctx context.Context, taskID string) (runtime.Task, error
 }
 
 func (s *Store) ListEvents(ctx context.Context, sessionID string, sinceSeq int64) ([]runtime.Event, error) {
-	var exists bool
-	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE id = $1)`, sessionID).Scan(&exists); err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, runtime.ErrNotFound
-	}
-	return queryEvents(ctx, s.pool, sessionID, sinceSeq)
+	var evs []runtime.Event
+	err := retryPG(ctx, func() error {
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE id = $1)`, sessionID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return runtime.ErrNotFound
+		}
+		var err error
+		evs, err = queryEvents(ctx, s.pool, sessionID, sinceSeq)
+		return err
+	})
+	return evs, err
 }
 
 func (s *Store) SubmitUserMessage(ctx context.Context, sessionID, text string) (string, runtime.Event, runtime.Task, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return "", runtime.Event{}, runtime.Task{}, err
-	}
-	defer tx.Rollback(ctx)
-
 	var (
-		agentID string
-		title   string
-		status  string
-		lastSeq int64
+		turnID = uuid.NewString()
+		evID   = uuid.NewString()
+		taskID = uuid.NewString()
+		ev     runtime.Event
+		task   runtime.Task
 	)
-	err = tx.QueryRow(ctx, `
-		SELECT agent_id, title, status, last_seq FROM sessions WHERE id = $1 FOR UPDATE
-	`, sessionID).Scan(&agentID, &title, &status, &lastSeq)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", runtime.Event{}, runtime.Task{}, runtime.ErrNotFound
-	}
-	if err != nil {
-		return "", runtime.Event{}, runtime.Task{}, err
-	}
-	if status != runtime.SessionStatusIdle {
-		return "", runtime.Event{}, runtime.Task{}, runtime.ErrSessionBusy
-	}
-
-	now := s.nowMs()
-	turnID := uuid.NewString()
-	payload, _ := json.Marshal(map[string]string{"text": text})
-	ev := runtime.Event{
-		ID:        uuid.NewString(),
-		Seq:       lastSeq + 1,
-		SessionID: sessionID,
-		TurnID:    turnID,
-		Type:      "user",
-		Payload:   payload,
-		TsMs:      now,
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO events (id, session_id, seq, turn_id, type, payload, ts_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`, ev.ID, ev.SessionID, ev.Seq, ev.TurnID, ev.Type, ev.Payload, ev.TsMs); err != nil {
-		return "", runtime.Event{}, runtime.Task{}, err
-	}
-
-	if title == "" {
-		runes := []rune(text)
-		if len(runes) > 40 {
-			runes = runes[:40]
+	err := retryPG(ctx, func() error {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return err
 		}
-		title = string(runes)
-	}
-	traceparent := telemetry.InjectTraceparent(ctx)
-	traceID := telemetry.TraceIDFromTraceparent(traceparent)
-	if _, err := tx.Exec(ctx, `
-		UPDATE sessions
-		SET title = $1, status = $2, last_seq = $3,
-		    last_trace_id = CASE WHEN $4 <> '' THEN $4 ELSE last_trace_id END,
-		    updated_at_ms = $5
-		WHERE id = $6
-	`, title, runtime.SessionStatusRunning, ev.Seq, traceID, now, sessionID); err != nil {
-		return "", runtime.Event{}, runtime.Task{}, err
-	}
+		defer tx.Rollback(ctx)
 
-	task := runtime.Task{
-		ID:          uuid.NewString(),
-		SessionID:   sessionID,
-		TurnID:      turnID,
-		AgentID:     agentID,
-		Status:      runtime.TaskStatusPending,
-		MaxAttempts: s.maxAttempts,
-		Traceparent: traceparent,
-		CreatedAtMs: now,
-		UpdatedAtMs: now,
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO tasks (id, session_id, turn_id, agent_id, status, max_attempts, traceparent, created_at_ms, updated_at_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
-	`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, task.MaxAttempts, task.Traceparent, now); err != nil {
-		return "", runtime.Event{}, runtime.Task{}, err
-	}
+		var existingSeq int64
+		if qErr := tx.QueryRow(ctx, `SELECT seq FROM events WHERE id = $1 AND session_id = $2`, evID, sessionID).Scan(&existingSeq); qErr == nil {
+			ev.Seq = existingSeq
+			return nil
+		}
 
-	if err := notifyEvents(ctx, tx, sessionID, ev.Seq); err != nil {
-		return "", runtime.Event{}, runtime.Task{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		var (
+			agentID string
+			title   string
+			status  string
+			lastSeq int64
+		)
+		err = tx.QueryRow(ctx, `
+			SELECT agent_id, title, status, last_seq FROM sessions WHERE id = $1 FOR UPDATE
+		`, sessionID).Scan(&agentID, &title, &status, &lastSeq)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return runtime.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if status != runtime.SessionStatusIdle {
+			return runtime.ErrSessionBusy
+		}
+
+		now := s.nowMs()
+		payload, _ := json.Marshal(map[string]string{"text": text})
+		ev = runtime.Event{
+			ID:        evID,
+			Seq:       lastSeq + 1,
+			SessionID: sessionID,
+			TurnID:    turnID,
+			Type:      "user",
+			Payload:   payload,
+			TsMs:      now,
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO events (id, session_id, seq, turn_id, type, payload, ts_ms)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`, ev.ID, ev.SessionID, ev.Seq, ev.TurnID, ev.Type, ev.Payload, ev.TsMs); err != nil {
+			return err
+		}
+
+		if title == "" {
+			runes := []rune(text)
+			if len(runes) > 40 {
+				runes = runes[:40]
+			}
+			title = string(runes)
+		}
+		traceparent := telemetry.InjectTraceparent(ctx)
+		traceID := telemetry.TraceIDFromTraceparent(traceparent)
+		if _, err := tx.Exec(ctx, `
+			UPDATE sessions
+			SET title = $1, status = $2, last_seq = $3,
+			    last_trace_id = CASE WHEN $4 <> '' THEN $4 ELSE last_trace_id END,
+			    updated_at_ms = $5
+			WHERE id = $6
+		`, title, runtime.SessionStatusRunning, ev.Seq, traceID, now, sessionID); err != nil {
+			return err
+		}
+
+		task = runtime.Task{
+			ID:          taskID,
+			SessionID:   sessionID,
+			TurnID:      turnID,
+			AgentID:     agentID,
+			Status:      runtime.TaskStatusPending,
+			MaxAttempts: s.maxAttempts,
+			Traceparent: traceparent,
+			CreatedAtMs: now,
+			UpdatedAtMs: now,
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tasks (id, session_id, turn_id, agent_id, status, max_attempts, traceparent, created_at_ms, updated_at_ms)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+		`, task.ID, task.SessionID, task.TurnID, task.AgentID, task.Status, task.MaxAttempts, task.Traceparent, now); err != nil {
+			return err
+		}
+
+		if err := notifyEvents(ctx, tx, sessionID, ev.Seq); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	})
+	if err != nil {
 		return "", runtime.Event{}, runtime.Task{}, err
 	}
 	return turnID, ev, task, nil
@@ -673,32 +756,44 @@ func insertTurnCancelledEventTx(ctx context.Context, tx pgx.Tx, sessionID, turnI
 }
 
 func (s *Store) ListCancelledTasks(ctx context.Context, workerID string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id FROM tasks
-		WHERE worker_id = $1 AND status = $2 AND lease_expires_at_ms > $3
-		ORDER BY cancel_requested_at_ms ASC, created_at_ms ASC
-	`, workerID, runtime.TaskStatusCancelled, s.nowMs())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	var out []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+	err := retryPG(ctx, func() error {
+		out = nil
+		rows, err := s.pool.Query(ctx, `
+			SELECT id FROM tasks
+			WHERE worker_id = $1 AND status = $2 AND lease_expires_at_ms > $3
+			ORDER BY cancel_requested_at_ms ASC, created_at_ms ASC
+		`, workerID, runtime.TaskStatusCancelled, s.nowMs())
+		if err != nil {
+			return err
 		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+		defer rows.Close()
+
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			out = append(out, id)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 // AcquireTask claims one pending or lease-expired task using FOR UPDATE SKIP LOCKED.
 // Tasks whose attempts have reached max_attempts are transitioned to dead_lettered and skipped.
 func (s *Store) AcquireTask(ctx context.Context, workerID string, leaseTTL time.Duration) (*runtime.AcquiredTask, error) {
 	for {
-		acq, deadLetterCandidate, err := s.tryAcquireOnce(ctx, workerID, leaseTTL)
+		var (
+			acq                 *runtime.AcquiredTask
+			deadLetterCandidate *runtime.Task
+		)
+		err := retryPG(ctx, func() error {
+			var err error
+			acq, deadLetterCandidate, err = s.tryAcquireOnce(ctx, workerID, leaseTTL)
+			return err
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -857,48 +952,65 @@ func (s *Store) deadLetterClaimableTask(ctx context.Context, taskID, sessionID s
 }
 
 func (s *Store) RenewLease(ctx context.Context, taskID, leaseID string, epoch int64, leaseTTL time.Duration) (runtime.Lease, error) {
-	now := s.nowMs()
-	expiresAt := now + leaseTTL.Milliseconds()
-	var cancelRequestedAtMs int64
-	err := s.pool.QueryRow(ctx, `
-		UPDATE tasks
-		SET lease_expires_at_ms = $1, updated_at_ms = $2
-		WHERE id = $3 AND status = $4 AND lease_id = $5 AND lease_epoch = $6
-		RETURNING cancel_requested_at_ms
-	`, expiresAt, now, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&cancelRequestedAtMs)
-	if err == nil {
-		return runtime.Lease{
-			LeaseID:         leaseID,
-			Epoch:           epoch,
-			ExpiresAtMs:     expiresAt,
-			CancelRequested: cancelRequestedAtMs > 0,
-		}, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return runtime.Lease{}, err
-	}
+	var lease runtime.Lease
+	err := retryPG(ctx, func() error {
+		now := s.nowMs()
+		expiresAt := now + leaseTTL.Milliseconds()
+		var cancelRequestedAtMs int64
+		err := s.pool.QueryRow(ctx, `
+			UPDATE tasks
+			SET lease_expires_at_ms = $1, updated_at_ms = $2
+			WHERE id = $3 AND status = $4 AND lease_id = $5 AND lease_epoch = $6
+			RETURNING cancel_requested_at_ms
+		`, expiresAt, now, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&cancelRequestedAtMs)
+		if err == nil {
+			lease = runtime.Lease{
+				LeaseID:         leaseID,
+				Epoch:           epoch,
+				ExpiresAtMs:     expiresAt,
+				CancelRequested: cancelRequestedAtMs > 0,
+			}
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 
-	var existingExpiresAt int64
-	err = s.pool.QueryRow(ctx, `
-		SELECT lease_expires_at_ms FROM tasks
-		WHERE id = $1 AND status = $2 AND lease_id = $3 AND lease_epoch = $4
-	`, taskID, runtime.TaskStatusCancelled, leaseID, epoch).Scan(&existingExpiresAt)
-	if err == nil {
-		return runtime.Lease{
-			LeaseID:         leaseID,
-			Epoch:           epoch,
-			ExpiresAtMs:     existingExpiresAt,
-			CancelRequested: true,
-		}, nil
-	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		return runtime.Lease{}, runtime.ErrStaleEpoch
-	}
-	return runtime.Lease{}, err
+		var existingExpiresAt int64
+		err = s.pool.QueryRow(ctx, `
+			SELECT lease_expires_at_ms FROM tasks
+			WHERE id = $1 AND status = $2 AND lease_id = $3 AND lease_epoch = $4
+		`, taskID, runtime.TaskStatusCancelled, leaseID, epoch).Scan(&existingExpiresAt)
+		if err == nil {
+			lease = runtime.Lease{
+				LeaseID:         leaseID,
+				Epoch:           epoch,
+				ExpiresAtMs:     existingExpiresAt,
+				CancelRequested: true,
+			}
+			return nil
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			return runtime.ErrStaleEpoch
+		}
+		return err
+	})
+	return lease, err
 }
 
 // AppendEvents enforces Write-Ahead monotonic seq + lease/epoch fencing inside one ACID transaction.
+// Retrying the exact same event batch (matched by event id + seq) is idempotent across transient PG drops.
 func (s *Store) AppendEvents(ctx context.Context, sessionID, leaseID string, epoch int64, events []runtime.Event) (int64, error) {
+	var lastSeq int64
+	err := retryPG(ctx, func() error {
+		var err error
+		lastSeq, err = s.appendEventsOnce(ctx, sessionID, leaseID, epoch, events)
+		return err
+	})
+	return lastSeq, err
+}
+
+func (s *Store) appendEventsOnce(ctx context.Context, sessionID, leaseID string, epoch int64, events []runtime.Event) (int64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -943,7 +1055,21 @@ func (s *Store) AppendEvents(ctx context.Context, sessionID, leaseID string, epo
 	}
 
 	nextSeq := lastSeq
+	inserted := 0
 	for _, ev := range events {
+		if ev.ID != "" && ev.Seq > 0 && ev.Seq <= lastSeq {
+			var existingSeq int64
+			qErr := tx.QueryRow(ctx, `
+				SELECT seq FROM events WHERE id = $1 AND session_id = $2
+			`, ev.ID, sessionID).Scan(&existingSeq)
+			if qErr == nil && existingSeq == ev.Seq {
+				continue
+			}
+			if qErr != nil && !errors.Is(qErr, pgx.ErrNoRows) {
+				return 0, qErr
+			}
+			return 0, runtime.ErrSeqConflict
+		}
 		nextSeq++
 		if ev.Seq != 0 && ev.Seq != nextSeq {
 			return 0, runtime.ErrSeqConflict
@@ -960,6 +1086,11 @@ func (s *Store) AppendEvents(ctx context.Context, sessionID, leaseID string, epo
 		`, ev.ID, sessionID, nextSeq, ev.TurnID, ev.Type, ev.Payload, ev.TsMs); err != nil {
 			return 0, err
 		}
+		inserted++
+	}
+
+	if inserted == 0 {
+		return lastSeq, nil
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -1128,44 +1259,51 @@ func writeDeadLetterTx(
 }
 
 func (s *Store) finishTask(ctx context.Context, taskID, leaseID string, epoch int64, taskStatus, sessionStatus, note string) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	now := s.nowMs()
-	var sessionID string
-	err = tx.QueryRow(ctx, `
-		UPDATE tasks
-		SET status = $1, error = $2, updated_at_ms = $3
-		WHERE id = $4 AND status = $5 AND lease_id = $6 AND lease_epoch = $7
-		RETURNING session_id
-	`, taskStatus, note, now, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&sessionID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		var status string
-		if qErr := tx.QueryRow(ctx, `
-			SELECT status FROM tasks WHERE id = $1 AND lease_id = $2 AND lease_epoch = $3
-		`, taskID, leaseID, epoch).Scan(&status); qErr == nil && status == runtime.TaskStatusCancelled {
-			return runtime.ErrTaskCancelled
+	return retryPG(ctx, func() error {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return err
 		}
-		return runtime.ErrStaleEpoch
-	}
-	if err != nil {
-		return err
-	}
-	var lastSeq int64
-	if err := tx.QueryRow(ctx, `
-		UPDATE sessions SET status = $1, active_worker_id = '', updated_at_ms = $2
-		WHERE id = $3
-		RETURNING last_seq
-	`, sessionStatus, now, sessionID).Scan(&lastSeq); err != nil {
-		return err
-	}
-	if err := notifyEvents(ctx, tx, sessionID, lastSeq); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+		defer tx.Rollback(ctx)
+
+		now := s.nowMs()
+		var sessionID string
+		err = tx.QueryRow(ctx, `
+			UPDATE tasks
+			SET status = $1, error = $2, updated_at_ms = $3
+			WHERE id = $4 AND status = $5 AND lease_id = $6 AND lease_epoch = $7
+			RETURNING session_id
+		`, taskStatus, note, now, taskID, runtime.TaskStatusLeased, leaseID, epoch).Scan(&sessionID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			var status string
+			if qErr := tx.QueryRow(ctx, `
+				SELECT status FROM tasks WHERE id = $1 AND lease_id = $2 AND lease_epoch = $3
+			`, taskID, leaseID, epoch).Scan(&status); qErr == nil {
+				if status == taskStatus {
+					return nil
+				}
+				if status == runtime.TaskStatusCancelled {
+					return runtime.ErrTaskCancelled
+				}
+			}
+			return runtime.ErrStaleEpoch
+		}
+		if err != nil {
+			return err
+		}
+		var lastSeq int64
+		if err := tx.QueryRow(ctx, `
+			UPDATE sessions SET status = $1, active_worker_id = '', updated_at_ms = $2
+			WHERE id = $3
+			RETURNING last_seq
+		`, sessionStatus, now, sessionID).Scan(&lastSeq); err != nil {
+			return err
+		}
+		if err := notifyEvents(ctx, tx, sessionID, lastSeq); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	})
 }
 
 type eventQuerier interface {
