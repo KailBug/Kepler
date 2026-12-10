@@ -9,8 +9,8 @@ import (
 
 func TestEmbeddedMigrations(t *testing.T) {
 	all := migrations.All()
-	if len(all) != 5 {
-		t.Fatalf("expected 5 migrations, got %d", len(all))
+	if len(all) != 6 {
+		t.Fatalf("expected 6 migrations, got %d", len(all))
 	}
 	for i, sql := range all {
 		if strings.TrimSpace(sql) == "" {
@@ -25,5 +25,9 @@ func TestEmbeddedMigrations(t *testing.T) {
 		!strings.Contains(migrations.WorkspaceSQL, "host_path") ||
 		!strings.Contains(migrations.WorkspaceSQL, "size_bytes") {
 		t.Fatalf("WorkspaceSQL missing expected schema: %s", migrations.WorkspaceSQL)
+	}
+	if !strings.Contains(migrations.RBACAuditSQL, "tenant_id") ||
+		!strings.Contains(migrations.RBACAuditSQL, "agent_id") {
+		t.Fatalf("RBACAuditSQL missing expected columns: %s", migrations.RBACAuditSQL)
 	}
 }
