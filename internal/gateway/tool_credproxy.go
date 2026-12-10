@@ -170,12 +170,18 @@ func RegisterCredentialProxyTool(gw *Gateway, opts CredentialProxyOptions) error
 
 			resp, err := client.Do(req)
 			if err != nil {
+				if ctx.Err() != nil {
+					return CallResult{}, ctx.Err()
+				}
 				return CallResult{Content: fmt.Sprintf("upstream request failed: %v", err), IsError: true}, nil
 			}
 			defer resp.Body.Close()
 
 			limited, err := io.ReadAll(io.LimitReader(resp.Body, maxProxyResponseSize+1))
 			if err != nil {
+				if ctx.Err() != nil {
+					return CallResult{}, ctx.Err()
+				}
 				return CallResult{Content: fmt.Sprintf("read upstream response: %v", err), IsError: true}, nil
 			}
 			truncated := len(limited) > maxProxyResponseSize
