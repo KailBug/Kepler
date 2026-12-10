@@ -98,14 +98,39 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("RenewLease(A): %v", err)
 		}
 
-		// Worker A appends an assistant event (seq=2).
+		// Worker A appends an assistant event (seq=2) with deterministic ID.
 		lastSeq, err := store.AppendEvents(ctx, sess.ID, acqA.Task.Lease.LeaseID, 1, []runtime.Event{{
+			ID:      "evt-idempotent-2",
+			Seq:     2,
 			TurnID:  turnID,
 			Type:    "assistant",
 			Payload: json.RawMessage(`{"text":"thinking"}`),
 		}})
 		if err != nil || lastSeq != 2 {
 			t.Fatalf("AppendEvents(A): lastSeq=%d err=%v", lastSeq, err)
+		}
+
+		// Replaying the exact same (id, seq) after an ambiguous commit is idempotent.
+		replaySeq, err := store.AppendEvents(ctx, sess.ID, acqA.Task.Lease.LeaseID, 1, []runtime.Event{{
+			ID:      "evt-idempotent-2",
+			Seq:     2,
+			TurnID:  turnID,
+			Type:    "assistant",
+			Payload: json.RawMessage(`{"text":"thinking"}`),
+		}})
+		if err != nil || replaySeq != 2 {
+			t.Fatalf("idempotent AppendEvents replay: lastSeq=%d err=%v", replaySeq, err)
+		}
+
+		// Conflicting event ID at an already-committed seq must still be rejected with ErrSeqConflict.
+		if _, err := store.AppendEvents(ctx, sess.ID, acqA.Task.Lease.LeaseID, 1, []runtime.Event{{
+			ID:      "evt-conflict-2",
+			Seq:     2,
+			TurnID:  turnID,
+			Type:    "assistant",
+			Payload: json.RawMessage(`{"text":"conflict"}`),
+		}}); !errors.Is(err, runtime.ErrSeqConflict) {
+			t.Fatalf("expected ErrSeqConflict for different event id at seq=2, got %v", err)
 		}
 
 		// Bad seq must be rejected with ErrSeqConflict.
@@ -156,6 +181,9 @@ func Run(t *testing.T, newStore Factory) {
 		}
 		if err := store.CompleteTask(ctx, acqB.Task.ID, acqB.Task.Lease.LeaseID, 2); err != nil {
 			t.Fatalf("CompleteTask(B): %v", err)
+		}
+		if err := store.CompleteTask(ctx, acqB.Task.ID, acqB.Task.Lease.LeaseID, 2); err != nil {
+			t.Fatalf("CompleteTask(B) idempotent replay: %v", err)
 		}
 
 		gotSess, evs, err := store.GetSession(ctx, sess.ID)
