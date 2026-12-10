@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -157,7 +158,7 @@ func (m *Module) Start(ctx context.Context) error {
 		}
 	}
 
-	gw := New(store)
+	gw := New(store).WithLogger(m.logger)
 	policy := m.opts.Policy
 	if policy == nil && strings.TrimSpace(m.opts.PolicyFile) != "" {
 		loaded, err := controlplane.LoadPolicyFile(m.opts.PolicyFile)
@@ -168,6 +169,19 @@ func (m *Module) Start(ctx context.Context) error {
 	}
 	if policy != nil {
 		gw.SetPolicy(policy)
+	}
+
+	if provider, ok := policy.(controlplane.UpstreamPolicyProvider); ok {
+		for _, upCfg := range provider.ConfiguredUpstreams() {
+			if err := gw.RegisterConfiguredUpstream(upCfg, UpstreamBuildOptions{
+				SandboxProvider: sb,
+				SandboxSpec:     spec,
+				Logger:          m.logger,
+			}); err != nil {
+				_ = gw.Close(ctx)
+				return fmt.Errorf("register upstream %q: %w", upCfg.Name, err)
+			}
+		}
 	}
 
 	if err := gw.Register(NewPythonExecToolWithOptions(PythonExecOptions{
@@ -232,10 +246,17 @@ func (m *Module) Stop(ctx context.Context) error {
 		m.stopReaper()
 		m.stopReaper = nil
 	}
-	if m.sandboxPool != nil {
-		err := m.sandboxPool.Close(ctx)
-		m.sandboxPool = nil
-		return err
+	var errs []error
+	if m.gateway != nil {
+		if err := m.gateway.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	if m.sandboxPool != nil {
+		if err := m.sandboxPool.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+		m.sandboxPool = nil
+	}
+	return errors.Join(errs...)
 }
