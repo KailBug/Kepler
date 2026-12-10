@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -27,13 +28,14 @@ type Gateway struct {
 	renewInterval time.Duration
 	logger        *slog.Logger
 
-	mu            sync.RWMutex
-	tools         map[string]Tool
-	upstreams     map[string]Upstream
-	upstreamOrder []string
-	upstreamCache map[string][]ToolMetadata
-	secrets       []string
-	policy        controlplane.PolicyEngine
+	mu                   sync.RWMutex
+	tools                map[string]Tool
+	upstreams            map[string]Upstream
+	upstreamOrder        []string
+	upstreamCache        map[string][]ToolMetadata
+	secrets              []string
+	policy               controlplane.PolicyEngine
+	sessionAgentResolver func(ctx context.Context, sessionID string) string
 }
 
 func New(store Store) *Gateway {
@@ -169,20 +171,148 @@ func (g *Gateway) startLockRenewal(ctx context.Context, key string, leaseEpoch i
 }
 
 // SetPolicy attaches a declarative PolicyEngine used during tools/list and tools/call.
+// Any configured authentication tokens exposed by the policy are automatically added to the secret scrubber.
 func (g *Gateway) SetPolicy(engine controlplane.PolicyEngine) {
+	var tokens []string
+	if tp, ok := engine.(controlplane.SecretTokensProvider); ok && tp != nil {
+		tokens = tp.ConfiguredSecretTokens()
+	}
 	g.mu.Lock()
 	g.policy = engine
+	for _, tok := range tokens {
+		if len(tok) >= 4 {
+			g.secrets = append(g.secrets, tok)
+		}
+	}
 	g.mu.Unlock()
 }
 
-func (g *Gateway) evaluatePolicy(toolName string) controlplane.ToolDecision {
+// SetSessionAgentResolver attaches an optional resolver looking up the authoritative agent_id
+// for a session_id when callers omit agentId in headers/_meta.
+func (g *Gateway) SetSessionAgentResolver(fn func(ctx context.Context, sessionID string) string) {
+	g.mu.Lock()
+	g.sessionAgentResolver = fn
+	g.mu.Unlock()
+}
+
+func (g *Gateway) resolveSessionAgent(ctx context.Context, sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	g.mu.RLock()
+	fn := g.sessionAgentResolver
+	g.mu.RUnlock()
+	if fn == nil {
+		return ""
+	}
+	return strings.TrimSpace(fn(ctx, sessionID))
+}
+
+func (g *Gateway) evaluatePolicy(principal controlplane.Principal, toolName string) controlplane.ToolDecision {
 	g.mu.RLock()
 	p := g.policy
 	g.mu.RUnlock()
+	return evaluatePolicyEngine(p, principal, toolName)
+}
+
+func evaluatePolicyEngine(p controlplane.PolicyEngine, principal controlplane.Principal, toolName string) controlplane.ToolDecision {
 	if p == nil {
 		return controlplane.ToolDecision{Effect: controlplane.EffectAllow}
 	}
+	if rbac, ok := p.(controlplane.RBACPolicyEngine); ok {
+		return rbac.Evaluate(principal, toolName)
+	}
 	return p.EvaluateTool(toolName)
+}
+
+// AuthenticateHTTPRequest resolves and verifies the caller's Principal from HTTP headers
+// ("Authorization: Bearer <token>" or "X-Kepler-Token") and unauthenticated fallback identity hints.
+//
+// When a token matches a configured PrincipalCredential:
+//   - Credential TenantID/AgentID authoritatively override fallback hints (preventing header/_meta spoofing).
+//   - If a tenant-scoped credential omits AgentID, fallbackAgent (or session agent resolution) is preserved.
+//
+// When an invalid token is presented against configured credentials, or when require_auth=true and no token
+// is supplied, ErrUnauthorized is returned along with the unverified fallback Principal for audit attribution.
+func (g *Gateway) AuthenticateHTTPRequest(headers http.Header, fallbackTenant, fallbackAgent string) (controlplane.Principal, error) {
+	fallback := controlplane.Principal{
+		TenantID: strings.TrimSpace(fallbackTenant),
+		AgentID:  strings.TrimSpace(fallbackAgent),
+	}
+
+	g.mu.RLock()
+	p := g.policy
+	g.mu.RUnlock()
+
+	auth, hasAuth := p.(controlplane.PrincipalAuthenticator)
+	token := extractRequestToken(headers)
+
+	if token != "" {
+		if hasAuth && auth.HasCredentials() {
+			verified, ok := auth.AuthenticateToken(token)
+			if !ok {
+				return fallback, fmt.Errorf("%w: invalid authentication token", ErrUnauthorized)
+			}
+			// Token-bound fields cannot be spoofed; tenant-wide worker tokens (empty AgentID) allow per-task agentId.
+			if verified.AgentID == "" {
+				verified.AgentID = fallback.AgentID
+			}
+			return verified, nil
+		}
+		if hasAuth && auth.RequireAuthentication() {
+			return fallback, fmt.Errorf("%w: invalid authentication token", ErrUnauthorized)
+		}
+		return fallback, nil
+	}
+
+	if hasAuth && auth.RequireAuthentication() {
+		return fallback, fmt.Errorf("%w: missing authentication token", ErrUnauthorized)
+	}
+	return fallback, nil
+}
+
+func extractRequestToken(headers http.Header) string {
+	if headers == nil {
+		return ""
+	}
+	if rawAuth := strings.TrimSpace(headers.Get("Authorization")); rawAuth != "" {
+		if len(rawAuth) > 7 && strings.EqualFold(rawAuth[:7], "Bearer ") {
+			return strings.TrimSpace(rawAuth[7:])
+		}
+	}
+	return strings.TrimSpace(headers.Get("X-Kepler-Token"))
+}
+
+// RecordDeniedAudit persists a "denied" audit record for rejected calls (e.g. authentication failures
+// before CallTool is entered), scrubbing any registered secrets from arguments and error text.
+func (g *Gateway) RecordDeniedAudit(ctx context.Context, toolName string, call CallContext, args json.RawMessage, reason string) {
+	if call.AgentID == "" && call.SessionID != "" {
+		call.AgentID = g.resolveSessionAgent(ctx, call.SessionID)
+	}
+	secrets := g.snapshotSecrets()
+	if len(args) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	redactedArgs := json.RawMessage(Redact(string(args), secrets))
+	if !json.Valid(redactedArgs) {
+		redactedArgs = json.RawMessage(`{}`)
+	}
+	cleanReason := Redact(reason, secrets)
+	_ = g.store.RecordAudit(context.WithoutCancel(ctx), AuditEntry{
+		ID:             uuid.NewString(),
+		TenantID:       call.TenantID,
+		AgentID:        call.AgentID,
+		SessionID:      call.SessionID,
+		TurnID:         call.TurnID,
+		ToolCallID:     call.ToolCallID,
+		IdempotencyKey: call.IdempotencyKey,
+		ToolName:       toolName,
+		Arguments:      redactedArgs,
+		Status:         "denied",
+		Error:          truncatePreview(cleanReason),
+		DurationMs:     0,
+		CreatedAtMs:    time.Now().UnixMilli(),
+	})
 }
 
 // AddSecret registers a secret value that will be scrubbed from all tool outputs and audit logs.
@@ -248,9 +378,14 @@ func (g *Gateway) ListTools() []ToolMetadata {
 }
 
 // ListToolsContext returns registered local and upstream tool metadata using ctx for upstream queries.
-// If an upstream transiently fails, the gateway logs a warning and falls back to its last cached tool list
-// so healthy local and sibling upstream tools remain available.
 func (g *Gateway) ListToolsContext(ctx context.Context) []ToolMetadata {
+	return g.ListToolsFor(ctx, controlplane.Principal{})
+}
+
+// ListToolsFor returns registered local and upstream tool metadata enriched with the RBAC policy
+// decision applicable to principal. If an upstream transiently fails, the gateway logs a warning
+// and falls back to its last cached tool list so healthy local and sibling upstream tools remain available.
+func (g *Gateway) ListToolsFor(ctx context.Context, principal controlplane.Principal) []ToolMetadata {
 	g.mu.RLock()
 	policy := g.policy
 	logger := g.logger
@@ -268,7 +403,7 @@ func (g *Gateway) ListToolsContext(ctx context.Context) []ToolMetadata {
 
 	out := make([]ToolMetadata, 0, len(localTools))
 	for _, meta := range localTools {
-		out = append(out, applyPolicyToMetadata(meta, policy))
+		out = append(out, applyPolicyToMetadata(meta, policy, principal))
 	}
 
 	for _, u := range upstreams {
@@ -292,7 +427,7 @@ func (g *Gateway) ListToolsContext(ctx context.Context) []ToolMetadata {
 		for _, remoteMeta := range remoteList {
 			namespaced := remoteMeta
 			namespaced.Name = controlplane.NamespaceTool(u.Name(), remoteMeta.Name)
-			out = append(out, applyPolicyToMetadata(namespaced, policy))
+			out = append(out, applyPolicyToMetadata(namespaced, policy, principal))
 		}
 	}
 
@@ -300,15 +435,17 @@ func (g *Gateway) ListToolsContext(ctx context.Context) []ToolMetadata {
 	return out
 }
 
-func applyPolicyToMetadata(meta ToolMetadata, policy controlplane.PolicyEngine) ToolMetadata {
+func applyPolicyToMetadata(meta ToolMetadata, policy controlplane.PolicyEngine, principal controlplane.Principal) ToolMetadata {
 	if policy != nil {
-		dec := policy.EvaluateTool(meta.Name)
+		dec := evaluatePolicyEngine(policy, principal, meta.Name)
 		meta.PolicyEffect = dec.Effect
 		if dec.Reason != "" {
 			meta.PolicyReason = dec.Reason
 		}
 		if dec.Effect == controlplane.EffectRequireApproval {
 			meta.RequireApproval = true
+		} else if dec.Effect == controlplane.EffectDeny {
+			meta.RequireApproval = false
 		}
 	} else if meta.RequireApproval {
 		meta.PolicyEffect = controlplane.EffectRequireApproval
@@ -345,13 +482,21 @@ func (g *Gateway) resolveToolHandler(toolName string) (ToolHandler, bool) {
 	}, true
 }
 
-// CallTool executes a registered local or upstream tool with policy enforcement,
-// idempotency protection, secret redaction, W3C traceparent spans, and audit logging.
+// CallTool executes a registered local or upstream tool with RBAC policy enforcement,
+// idempotency protection, secret redaction, W3C traceparent spans, and principal audit logging.
 func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContext, args json.RawMessage) (CallResult, error) {
+	call.TenantID = strings.TrimSpace(call.TenantID)
+	call.AgentID = strings.TrimSpace(call.AgentID)
+	if call.AgentID == "" && call.SessionID != "" {
+		call.AgentID = g.resolveSessionAgent(ctx, call.SessionID)
+	}
+
 	ctx, span := telemetry.Tracer("kepler.gateway").Start(ctx, "kepler.gateway.tool_call")
 	defer span.End()
 	span.SetAttributes(
 		attribute.String("gen_ai.tool.name", toolName),
+		attribute.String("kepler.tenant_id", call.TenantID),
+		attribute.String("kepler.agent_id", call.AgentID),
 		attribute.String("kepler.session_id", call.SessionID),
 		attribute.String("kepler.turn_id", call.TurnID),
 		attribute.String("kepler.tool_call_id", call.ToolCallID),
@@ -378,8 +523,9 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 		redactedArgs = json.RawMessage(`{}`)
 	}
 
-	// 0. Declarative policy gate (deny blocks execution before side effects & records denied audit)
-	if dec := g.evaluatePolicy(toolName); dec.Effect == controlplane.EffectDeny {
+	// 0. Declarative RBAC & tool policy gate (deny blocks execution before side effects & records denied audit)
+	principal := controlplane.Principal{TenantID: call.TenantID, AgentID: call.AgentID}
+	if dec := g.evaluatePolicy(principal, toolName); dec.Effect == controlplane.EffectDeny {
 		reason := dec.Reason
 		if reason == "" {
 			reason = "tool call denied by governance policy"
@@ -388,6 +534,8 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 		span.SetStatus(codes.Error, reason)
 		_ = g.store.RecordAudit(context.WithoutCancel(ctx), AuditEntry{
 			ID:             uuid.NewString(),
+			TenantID:       call.TenantID,
+			AgentID:        call.AgentID,
 			SessionID:      call.SessionID,
 			TurnID:         call.TurnID,
 			ToolCallID:     call.ToolCallID,
@@ -417,6 +565,8 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 			span.SetAttributes(attribute.String("kepler.tool.status", "cached"), attribute.Bool("kepler.idempotency.hit", true))
 			_ = g.store.RecordAudit(ctx, AuditEntry{
 				ID:             uuid.NewString(),
+				TenantID:       call.TenantID,
+				AgentID:        call.AgentID,
 				SessionID:      call.SessionID,
 				TurnID:         call.TurnID,
 				ToolCallID:     call.ToolCallID,
@@ -453,6 +603,8 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 		span.SetStatus(codes.Error, errMsg)
 		_ = g.store.RecordAudit(context.WithoutCancel(ctx), AuditEntry{
 			ID:             uuid.NewString(),
+			TenantID:       call.TenantID,
+			AgentID:        call.AgentID,
 			SessionID:      call.SessionID,
 			TurnID:         call.TurnID,
 			ToolCallID:     call.ToolCallID,
@@ -484,6 +636,8 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 	span.SetAttributes(attribute.String("kepler.tool.status", status))
 	_ = g.store.RecordAudit(context.WithoutCancel(ctx), AuditEntry{
 		ID:             uuid.NewString(),
+		TenantID:       call.TenantID,
+		AgentID:        call.AgentID,
 		SessionID:      call.SessionID,
 		TurnID:         call.TurnID,
 		ToolCallID:     call.ToolCallID,
