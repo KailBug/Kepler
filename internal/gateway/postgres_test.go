@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/KailBug/Kepler/internal/gateway"
+	"github.com/KailBug/Kepler/migrations"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -24,6 +25,15 @@ func TestPostgresGatewayStore(t *testing.T) {
 		t.Fatalf("pgxpool.New: %v", err)
 	}
 	t.Cleanup(pool.Close)
+
+	// Verify full migrations.All() (001..006) are idempotent on PostgreSQL 16.
+	for pass := 1; pass <= 2; pass++ {
+		for i, sql := range migrations.All() {
+			if _, err := pool.Exec(ctx, sql); err != nil {
+				t.Fatalf("migrations.All()[%d] pass %d failed: %v", i, pass, err)
+			}
+		}
+	}
 
 	now := time.Now()
 	store := gateway.NewPostgresStore(pool).
@@ -134,8 +144,10 @@ func TestPostgresGatewayStore(t *testing.T) {
 		t.Fatalf("completed record missing after reaper: cached=%+v acquired=%v err=%v", cached, acquired, err)
 	}
 
-	// 4. Audit log write + filtered read
+	// 4. Audit log write + principal attribution (tenant_id / agent_id) + filtered read
 	if err := store.RecordAudit(ctx, gateway.AuditEntry{
+		TenantID:       "ops",
+		AgentID:        "sre-agent",
 		SessionID:      "s1",
 		TurnID:         "t1",
 		ToolCallID:     "c1",
@@ -146,10 +158,27 @@ func TestPostgresGatewayStore(t *testing.T) {
 		OutputPreview:  "42",
 		DurationMs:     120,
 	}); err != nil {
-		t.Fatalf("RecordAudit: %v", err)
+		t.Fatalf("RecordAudit(ok): %v", err)
 	}
+	if err := store.RecordAudit(ctx, gateway.AuditEntry{
+		TenantID:  "public",
+		AgentID:   "guest-agent",
+		SessionID: "s2",
+		ToolName:  "http_proxy",
+		Arguments: json.RawMessage(`{"target":"prod"}`),
+		Status:    "denied",
+		Error:     "public tenant prohibited",
+	}); err != nil {
+		t.Fatalf("RecordAudit(denied): %v", err)
+	}
+
 	entries, err := store.ListAuditLogs(ctx, gateway.AuditFilter{SessionID: "s1", Limit: 10})
-	if err != nil || len(entries) != 1 || entries[0].OutputPreview != "42" {
-		t.Fatalf("ListAuditLogs: entries=%+v err=%v", entries, err)
+	if err != nil || len(entries) != 1 || entries[0].OutputPreview != "42" || entries[0].TenantID != "ops" || entries[0].AgentID != "sre-agent" {
+		t.Fatalf("ListAuditLogs(session=s1): entries=%+v err=%v", entries, err)
+	}
+
+	deniedEntries, err := store.ListAuditLogs(ctx, gateway.AuditFilter{TenantID: "public", AgentID: "guest-agent", Limit: 10})
+	if err != nil || len(deniedEntries) != 1 || deniedEntries[0].Status != "denied" || deniedEntries[0].ToolName != "http_proxy" {
+		t.Fatalf("ListAuditLogs(tenant=public, agent=guest-agent): entries=%+v err=%v", deniedEntries, err)
 	}
 }
