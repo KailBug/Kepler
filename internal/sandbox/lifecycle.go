@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"io"
 	"time"
 )
 
@@ -46,4 +47,22 @@ type ContainerLister interface {
 // sandbox container is still running and healthy before reuse or during periodic maintenance.
 type HealthChecker interface {
 	CheckHealth(ctx context.Context, lease Lease) error
+}
+
+// InteractiveSession represents a long-lived process with bidirectional stdio streams
+// executing inside an acquired sandbox Lease.
+// Callers must finish reading Stdout and Stderr before calling Wait.
+type InteractiveSession interface {
+	Stdin() io.WriteCloser
+	Stdout() io.ReadCloser
+	Stderr() io.ReadCloser
+	Wait() error
+	Kill() error
+}
+
+// InteractiveExecutor is an optional capability implemented by sandbox.Providers
+// (such as docker.Provider and pool.Provider) to host persistent interactive
+// stdio processes (e.g. sandboxed stdio MCP servers) inside an isolated container.
+type InteractiveExecutor interface {
+	StartInteractive(ctx context.Context, lease Lease, req ExecRequest) (InteractiveSession, error)
 }
