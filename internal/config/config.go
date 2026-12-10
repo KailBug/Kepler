@@ -39,6 +39,7 @@ type Config struct {
 	DockerCmd               string // e.g. "docker" (Linux/WSL2) or "wsl -e docker" (Windows -> WSL2)
 	ProxyTargets            string // optional JSON array of gateway.CredentialBinding
 	PolicyFile              string // optional path to YAML/JSON tool governance policy
+	IdempotencyTTL          time.Duration // optional override for gateway in_progress idempotency lock TTL (0 -> default 2m)
 	OTLPEndpoint        string // optional OTLP HTTP endpoint (e.g. "http://127.0.0.1:4318")
 	OTLPMetricsEndpoint string // optional OTLP HTTP metrics endpoint (e.g. OTel Collector)
 	JaegerUIURL         string // optional Jaeger UI base URL for console trace links
@@ -74,6 +75,7 @@ func LoadFromEnv() Config {
 		DockerCmd:               envOrDefault("KEPLER_DOCKER_CMD", "docker"),
 		ProxyTargets:            os.Getenv("KEPLER_PROXY_TARGETS"),
 		PolicyFile:              os.Getenv("KEPLER_POLICY_FILE"),
+		IdempotencyTTL:          envDurationOrDefault("KEPLER_IDEMPOTENCY_TTL", 0),
 		OTLPEndpoint:            os.Getenv("KEPLER_OTLP_ENDPOINT"),
 		OTLPMetricsEndpoint:     os.Getenv("KEPLER_OTLP_METRICS_ENDPOINT"),
 		JaegerUIURL:             envOrDefault("KEPLER_JAEGER_UI_URL", "http://127.0.0.1:16686"),
