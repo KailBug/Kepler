@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -302,7 +303,28 @@ func mapStoreError(err error) error {
 		return connect.NewError(connect.CodeAborted, err.Error())
 	case errors.Is(err, ErrSessionBusy), errors.Is(err, ErrNotWaitingReview):
 		return connect.NewError(connect.CodeFailedPrecondition, err.Error())
+	case isTransientStoreError(err):
+		return connect.NewError(connect.CodeUnavailable, err.Error())
 	default:
 		return connect.NewError(connect.CodeInternal, err.Error())
 	}
+}
+
+func isTransientStoreError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "57p01") ||
+		strings.Contains(msg, "57p02") ||
+		strings.Contains(msg, "57p03") ||
+		strings.Contains(msg, "terminating connection") ||
+		strings.Contains(msg, "conn closed") ||
+		strings.Contains(msg, "connection closed") ||
+		strings.Contains(msg, "unexpected eof") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "wsarecv") ||
+		strings.Contains(msg, "wsasend") ||
+		strings.Contains(msg, "sqlstate 08")
 }
