@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/KailBug/Kepler/internal/controlplane"
 	"github.com/KailBug/Kepler/internal/telemetry"
 	"github.com/google/uuid"
 )
@@ -98,6 +99,10 @@ func (g *Gateway) MCPHandler() http.Handler {
 
 		switch req.Method {
 		case "initialize":
+			if _, authErr := g.AuthenticateHTTPRequest(r.Header, r.Header.Get("X-Kepler-Tenant"), r.Header.Get("X-Kepler-Agent-Id")); authErr != nil {
+				writeRPCError(w, http.StatusUnauthorized, req.ID, -32003, authErr.Error())
+				return
+			}
 			var params struct {
 				ProtocolVersion string `json:"protocolVersion"`
 			}
@@ -122,8 +127,17 @@ func (g *Gateway) MCPHandler() http.Handler {
 			writeRPCResult(w, req.ID, map[string]any{})
 
 		case "tools/list":
+			principal, authErr := g.AuthenticateHTTPRequest(
+				r.Header,
+				r.Header.Get("X-Kepler-Tenant"),
+				r.Header.Get("X-Kepler-Agent-Id"),
+			)
+			if authErr != nil {
+				writeRPCError(w, http.StatusUnauthorized, req.ID, -32003, authErr.Error())
+				return
+			}
 			reqCtx := telemetry.ExtractHTTPHeaders(r.Context(), r.Header)
-			tools := g.ListToolsContext(reqCtx)
+			tools := g.ListToolsFor(reqCtx, principal)
 			wireTools := make([]map[string]any, len(tools))
 			for i, t := range tools {
 				item := map[string]any{
@@ -151,6 +165,9 @@ func (g *Gateway) MCPHandler() http.Handler {
 				Arguments json.RawMessage `json:"arguments"`
 				Meta      struct {
 					IdempotencyKey string `json:"idempotencyKey"`
+					Tenant         string `json:"tenant"`
+					TenantID       string `json:"tenantId"`
+					AgentID        string `json:"agentId"`
 					SessionID      string `json:"sessionId"`
 					TurnID         string `json:"turnId"`
 					ToolCallID     string `json:"toolCallId"`
@@ -170,12 +187,23 @@ func (g *Gateway) MCPHandler() http.Handler {
 				}
 			}
 
+			rawTenant := firstNonEmpty(r.Header.Get("X-Kepler-Tenant"), params.Meta.Tenant, params.Meta.TenantID)
+			rawAgent := firstNonEmpty(r.Header.Get("X-Kepler-Agent-Id"), params.Meta.AgentID)
+			principal, authErr := g.AuthenticateHTTPRequest(r.Header, rawTenant, rawAgent)
+
 			callCtx := CallContext{
+				TenantID:       principal.TenantID,
+				AgentID:        principal.AgentID,
 				IdempotencyKey: firstNonEmpty(r.Header.Get("Idempotency-Key"), params.Meta.IdempotencyKey),
 				SessionID:      firstNonEmpty(r.Header.Get("X-Kepler-Session-Id"), params.Meta.SessionID),
 				TurnID:         firstNonEmpty(r.Header.Get("X-Kepler-Turn-Id"), params.Meta.TurnID),
 				ToolCallID:     firstNonEmpty(r.Header.Get("X-Kepler-Tool-Call-Id"), params.Meta.ToolCallID),
 				LeaseEpoch:     leaseEpoch,
+			}
+			if authErr != nil {
+				g.RecordDeniedAudit(r.Context(), params.Name, callCtx, params.Arguments, authErr.Error())
+				writeRPCError(w, http.StatusUnauthorized, req.ID, -32003, authErr.Error())
+				return
 			}
 
 			// Propagate W3C trace context from JSON-RPC _meta.traceparent (preferred per-call) or HTTP header.
@@ -219,10 +247,15 @@ func (g *Gateway) MCPHandler() http.Handler {
 	})
 }
 
-// ToolsHandler returns an http.Handler serving GET /api/v1/tools for Console visibility.
+// ToolsHandler returns an http.Handler serving GET /api/v1/tools?tenantId=&agentId= for Console visibility.
 func (g *Gateway) ToolsHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tools := g.ListToolsContext(r.Context())
+		q := r.URL.Query()
+		principal := controlplane.Principal{
+			TenantID: firstNonEmpty(q.Get("tenantId"), q.Get("tenant"), r.Header.Get("X-Kepler-Tenant")),
+			AgentID:  firstNonEmpty(q.Get("agentId"), r.Header.Get("X-Kepler-Agent-Id")),
+		}
+		tools := g.ListToolsFor(r.Context(), principal)
 		if tools == nil {
 			tools = []ToolMetadata{}
 		}
@@ -248,9 +281,12 @@ func (g *Gateway) AuditHandler() http.Handler {
 			}
 			limit = v
 		}
+		q := r.URL.Query()
 		entries, err := g.ListAuditLogs(r.Context(), AuditFilter{
-			SessionID: r.URL.Query().Get("sessionId"),
-			ToolName:  r.URL.Query().Get("toolName"),
+			TenantID:  firstNonEmpty(q.Get("tenantId"), q.Get("tenant")),
+			AgentID:   q.Get("agentId"),
+			SessionID: q.Get("sessionId"),
+			ToolName:  q.Get("toolName"),
 			Limit:     limit,
 		})
 		if err != nil {
