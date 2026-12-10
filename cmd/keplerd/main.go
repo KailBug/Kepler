@@ -37,6 +37,16 @@ type runtimeModule struct {
 
 func (m *runtimeModule) Name() string        { return "runtime" }
 func (m *runtimeModule) Pool() *pgxpool.Pool { return m.pool }
+func (m *runtimeModule) ResolveSessionAgent(ctx context.Context, sessionID string) string {
+	if m.store == nil || sessionID == "" {
+		return ""
+	}
+	sess, _, err := m.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return ""
+	}
+	return sess.AgentID
+}
 
 func (m *runtimeModule) Start(ctx context.Context) error {
 	notifierBackend := strings.ToLower(strings.TrimSpace(m.cfg.NotifierBackend))
@@ -187,6 +197,7 @@ func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api
 		SandboxPoolReapInterval: cfg.SandboxPoolReapInterval,
 		WorkspaceRootDir:        cfg.WorkspaceDir,
 		ProxyTargets:            cfg.ProxyTargets,
+		SessionAgentResolver:    rt.ResolveSessionAgent,
 	})
 	srv.SetSandboxPoolStatsProvider(func() any {
 		if wp := gw.SandboxPool(); wp != nil {
