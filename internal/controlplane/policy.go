@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"maps"
 	"net/url"
@@ -23,6 +24,12 @@ const (
 	DefaultUpstreamTimeout = 15 * time.Second
 )
 
+// Principal identifies the caller (tenant and agent) invoking or listing MCP tools.
+type Principal struct {
+	TenantID string `json:"tenantId,omitempty"`
+	AgentID  string `json:"agentId,omitempty"`
+}
+
 // ToolDecision is the outcome of evaluating a tool against the governance policy.
 type ToolDecision struct {
 	Effect string `json:"effect"`
@@ -32,6 +39,29 @@ type ToolDecision struct {
 // PolicyEngine decouples MCP Gateway from concrete policy backends (static YAML, OPA, RBAC).
 type PolicyEngine interface {
 	EvaluateTool(toolName string) ToolDecision
+}
+
+// RBACPolicyEngine extends PolicyEngine with caller Principal-aware RBAC evaluation.
+type RBACPolicyEngine interface {
+	PolicyEngine
+	Evaluate(principal Principal, toolName string) ToolDecision
+}
+
+// PrincipalAuthenticator is an optional interface implemented by PolicyEngines that bind
+// static bearer/API tokens to verified (tenant, agentId) identities.
+type PrincipalAuthenticator interface {
+	// RequireAuthentication reports whether unauthenticated callers without a valid token must be rejected.
+	RequireAuthentication() bool
+	// HasCredentials reports whether any token-to-principal bindings are configured.
+	HasCredentials() bool
+	// AuthenticateToken resolves a bearer/API token into a verified Principal using constant-time comparison.
+	AuthenticateToken(token string) (Principal, bool)
+}
+
+// SecretTokensProvider is an optional interface exposing configured auth tokens so Gateway
+// can register them with its secret scrubber to prevent accidental leakage.
+type SecretTokensProvider interface {
+	ConfiguredSecretTokens() []string
 }
 
 // UpstreamPolicyProvider is an optional interface implemented by PolicyEngines
@@ -44,6 +74,25 @@ type UpstreamPolicyProvider interface {
 type ToolRule struct {
 	Effect string `yaml:"effect" json:"effect"`
 	Reason string `yaml:"reason,omitempty" json:"reason,omitempty"`
+}
+
+// PrincipalCredential binds a caller bearer token / API key to an authoritative Principal.
+type PrincipalCredential struct {
+	Token    string `yaml:"token" json:"token"`
+	TenantID string `yaml:"tenant,omitempty" json:"tenant,omitempty"`
+	AgentID  string `yaml:"agent_id,omitempty" json:"agentId,omitempty"`
+}
+
+// RBACRule matches (tenant, agent_id, tool) patterns in declaration order.
+// Supported patterns:
+//   - tenant / agent_id: exact match, prefix wildcard ("readonly-*"), or "*" (omitted defaults to "*")
+//   - tool: exact match ("http_proxy", "fs.write_file"), upstream wildcard ("fs.*"), prefix wildcard, or "*"
+type RBACRule struct {
+	TenantID string `yaml:"tenant,omitempty" json:"tenant,omitempty"`
+	AgentID  string `yaml:"agent_id,omitempty" json:"agentId,omitempty"`
+	Tool     string `yaml:"tool" json:"tool"`
+	Effect   string `yaml:"effect" json:"effect"`
+	Reason   string `yaml:"reason,omitempty" json:"reason,omitempty"`
 }
 
 // UpstreamConfig declares an external MCP server proxied and governed by Kepler Gateway.
@@ -80,10 +129,21 @@ func (u UpstreamConfig) Clone() UpstreamConfig {
 
 // StaticPolicy represents a declarative YAML/JSON policy file.
 type StaticPolicy struct {
-	DefaultEffect string              `yaml:"default_effect,omitempty" json:"defaultEffect,omitempty"`
-	Tools         map[string]ToolRule `yaml:"tools,omitempty" json:"tools,omitempty"`
-	Upstreams     []UpstreamConfig    `yaml:"upstreams,omitempty" json:"upstreams,omitempty"`
+	DefaultEffect string                `yaml:"default_effect,omitempty" json:"defaultEffect,omitempty"`
+	RequireAuth   bool                  `yaml:"require_auth,omitempty" json:"requireAuth,omitempty"`
+	Principals    []PrincipalCredential `yaml:"principals,omitempty" json:"principals,omitempty"`
+	RBAC          []RBACRule            `yaml:"rbac,omitempty" json:"rbac,omitempty"`
+	Tools         map[string]ToolRule   `yaml:"tools,omitempty" json:"tools,omitempty"`
+	Upstreams     []UpstreamConfig      `yaml:"upstreams,omitempty" json:"upstreams,omitempty"`
 }
+
+var (
+	_ PolicyEngine           = (*StaticPolicy)(nil)
+	_ RBACPolicyEngine       = (*StaticPolicy)(nil)
+	_ PrincipalAuthenticator = (*StaticPolicy)(nil)
+	_ SecretTokensProvider   = (*StaticPolicy)(nil)
+	_ UpstreamPolicyProvider = (*StaticPolicy)(nil)
+)
 
 // NamespaceTool builds the canonical "<upstream>.<tool>" tool identifier exposed by Kepler Gateway.
 func NamespaceTool(upstreamName, remoteToolName string) string {
@@ -121,6 +181,52 @@ func ParsePolicy(raw []byte) (*StaticPolicy, error) {
 	if err := validateEffect(p.DefaultEffect); err != nil {
 		return nil, fmt.Errorf("default_effect: %w", err)
 	}
+
+	seenTokens := make(map[string]struct{}, len(p.Principals))
+	for i := range p.Principals {
+		cred := p.Principals[i]
+		cred.Token = strings.TrimSpace(cred.Token)
+		cred.TenantID = strings.TrimSpace(cred.TenantID)
+		cred.AgentID = strings.TrimSpace(cred.AgentID)
+		if cred.Token == "" {
+			return nil, fmt.Errorf("principals[%d]: token is required", i)
+		}
+		if cred.TenantID == "" && cred.AgentID == "" {
+			return nil, fmt.Errorf("principals[%d]: at least one of tenant or agent_id is required", i)
+		}
+		if _, dup := seenTokens[cred.Token]; dup {
+			return nil, fmt.Errorf("principals[%d]: duplicate token", i)
+		}
+		seenTokens[cred.Token] = struct{}{}
+		p.Principals[i] = cred
+	}
+	if p.RequireAuth && len(p.Principals) == 0 {
+		return nil, fmt.Errorf("require_auth=true requires at least one entry in principals")
+	}
+
+	for i := range p.RBAC {
+		rule := p.RBAC[i]
+		rule.TenantID = strings.TrimSpace(rule.TenantID)
+		if rule.TenantID == "" {
+			rule.TenantID = "*"
+		}
+		rule.AgentID = strings.TrimSpace(rule.AgentID)
+		if rule.AgentID == "" {
+			rule.AgentID = "*"
+		}
+		rule.Tool = strings.TrimSpace(rule.Tool)
+		if rule.Tool == "" {
+			return nil, fmt.Errorf("rbac[%d]: tool pattern is required", i)
+		}
+		if rule.Effect == "" {
+			rule.Effect = p.DefaultEffect
+		}
+		if err := validateEffect(rule.Effect); err != nil {
+			return nil, fmt.Errorf("rbac[%d] (tool %q): %w", i, rule.Tool, err)
+		}
+		p.RBAC[i] = rule
+	}
+
 	for name, rule := range p.Tools {
 		if strings.TrimSpace(name) == "" {
 			return nil, fmt.Errorf("policy tool name cannot be empty")
@@ -150,6 +256,53 @@ func ParsePolicy(raw []byte) (*StaticPolicy, error) {
 	return &p, nil
 }
 
+// RequireAuthentication reports whether unauthenticated requests must be rejected.
+func (p *StaticPolicy) RequireAuthentication() bool {
+	return p != nil && p.RequireAuth
+}
+
+// HasCredentials reports whether any token-to-principal bindings are configured.
+func (p *StaticPolicy) HasCredentials() bool {
+	return p != nil && len(p.Principals) > 0
+}
+
+// AuthenticateToken resolves a bearer/API token into a verified Principal using constant-time comparison.
+func (p *StaticPolicy) AuthenticateToken(token string) (Principal, bool) {
+	if p == nil {
+		return Principal{}, false
+	}
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return Principal{}, false
+	}
+	var matched Principal
+	found := false
+	for _, cred := range p.Principals {
+		if subtle.ConstantTimeCompare([]byte(cred.Token), []byte(tok)) == 1 {
+			matched = Principal{
+				TenantID: cred.TenantID,
+				AgentID:  cred.AgentID,
+			}
+			found = true
+		}
+	}
+	return matched, found
+}
+
+// ConfiguredSecretTokens returns all configured authentication tokens for automatic log/output redaction.
+func (p *StaticPolicy) ConfiguredSecretTokens() []string {
+	if p == nil || len(p.Principals) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(p.Principals))
+	for _, c := range p.Principals {
+		if c.Token != "" {
+			out = append(out, c.Token)
+		}
+	}
+	return out
+}
+
 // ConfiguredUpstreams returns a defensive copy of all declared UpstreamConfigs.
 func (p *StaticPolicy) ConfiguredUpstreams() []UpstreamConfig {
 	if p == nil || len(p.Upstreams) == 0 {
@@ -162,18 +315,36 @@ func (p *StaticPolicy) ConfiguredUpstreams() []UpstreamConfig {
 	return out
 }
 
-// EvaluateTool resolves governance decision in precedence order:
-//  1. Exact match in Tools (e.g. "github.delete_repo" or "python_exec")
-//  2. Upstream wildcard match in Tools (e.g. "github.*")
-//  3. DefaultEffect (fallback "allow")
+// EvaluateTool evaluates governance rules without caller identity context.
 func (p *StaticPolicy) EvaluateTool(toolName string) ToolDecision {
+	return p.Evaluate(Principal{}, toolName)
+}
+
+// Evaluate resolves governance decision for (principal, toolName) in precedence order:
+//  1. First matching rule in RBAC (tenant × agent_id × tool)
+//  2. Exact match in Tools (e.g. "github.delete_repo" or "python_exec")
+//  3. Upstream wildcard match in Tools (e.g. "github.*")
+//  4. DefaultEffect (fallback "allow")
+func (p *StaticPolicy) Evaluate(principal Principal, toolName string) ToolDecision {
 	if p == nil {
 		return ToolDecision{Effect: EffectAllow}
 	}
-	if rule, ok := p.Tools[toolName]; ok {
+	tenant := strings.TrimSpace(principal.TenantID)
+	agent := strings.TrimSpace(principal.AgentID)
+	tool := strings.TrimSpace(toolName)
+
+	for _, rule := range p.RBAC {
+		if matchIdentityPattern(rule.TenantID, tenant) &&
+			matchIdentityPattern(rule.AgentID, agent) &&
+			matchToolPattern(rule.Tool, tool) {
+			return ToolDecision{Effect: rule.Effect, Reason: rule.Reason}
+		}
+	}
+
+	if rule, ok := p.Tools[tool]; ok {
 		return ToolDecision{Effect: rule.Effect, Reason: rule.Reason}
 	}
-	if upstream, _, ok := SplitNamespacedTool(toolName); ok {
+	if upstream, _, ok := SplitNamespacedTool(tool); ok {
 		if rule, exists := p.Tools[upstream+".*"]; exists {
 			return ToolDecision{Effect: rule.Effect, Reason: rule.Reason}
 		}
@@ -182,6 +353,30 @@ func (p *StaticPolicy) EvaluateTool(toolName string) ToolDecision {
 		return ToolDecision{Effect: p.DefaultEffect}
 	}
 	return ToolDecision{Effect: EffectAllow}
+}
+
+func matchIdentityPattern(pattern, value string) bool {
+	if pattern == "" || pattern == "*" {
+		return true
+	}
+	if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
+		return strings.HasPrefix(value, prefix)
+	}
+	return value == pattern
+}
+
+func matchToolPattern(pattern, toolName string) bool {
+	if pattern == "*" {
+		return true
+	}
+	if wantUpstream, ok := strings.CutSuffix(pattern, ".*"); ok && wantUpstream != "" {
+		u, _, isNamespaced := SplitNamespacedTool(toolName)
+		return isNamespaced && u == wantUpstream
+	}
+	if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
+		return strings.HasPrefix(toolName, prefix)
+	}
+	return toolName == pattern
 }
 
 func normalizeAndValidateUpstream(u UpstreamConfig) (UpstreamConfig, error) {
