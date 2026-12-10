@@ -49,15 +49,44 @@ func (s *PostgresStore) LeaseTTL() time.Duration {
 }
 
 func (s *PostgresStore) Migrate(ctx context.Context) error {
-	for _, sql := range []string{migrations.GatewaySQL, migrations.TaskRetrySQL, migrations.RBACAuditSQL} {
-		if _, err := s.pool.Exec(ctx, sql); err != nil {
-			return err
-		}
+	return migrations.Apply(ctx, s.pool, []migrations.Migration{
+		{Version: "002_gateway", SQL: migrations.GatewaySQL},
+		{Version: "004_task_retry:gateway", SQL: migrations.TaskRetrySQL},
+		{Version: "006_rbac_audit", SQL: migrations.RBACAuditSQL},
+	})
+}
+
+func isTransientPGConnError(err error) bool {
+	if err == nil {
+		return false
 	}
-	return nil
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "57p01") ||
+		strings.Contains(msg, "terminating connection") ||
+		strings.Contains(msg, "conn closed") ||
+		strings.Contains(msg, "connection closed") ||
+		strings.Contains(msg, "unexpected eof") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset")
 }
 
 func (s *PostgresStore) BeginIdempotency(ctx context.Context, call CallContext, toolName string) (*CallResult, bool, error) {
+	var (
+		cached   *CallResult
+		acquired bool
+		err      error
+	)
+	for attempt := 0; attempt < 3; attempt++ {
+		cached, acquired, err = s.beginIdempotencyOnce(ctx, call, toolName)
+		if err == nil || !isTransientPGConnError(err) || ctx.Err() != nil {
+			return cached, acquired, err
+		}
+		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+	}
+	return cached, acquired, err
+}
+
+func (s *PostgresStore) beginIdempotencyOnce(ctx context.Context, call CallContext, toolName string) (*CallResult, bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, false, err
@@ -172,11 +201,17 @@ func (s *PostgresStore) FinishIdempotency(ctx context.Context, key string, lease
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `
-		UPDATE tool_idempotency
-		SET status = $1, result = $2, lease_expires_at_ms = 0, updated_at_ms = $3
-		WHERE idempotency_key = $4 AND status = $5 AND lease_epoch = $6
-	`, IdempotencyStatusCompleted, raw, s.now().UnixMilli(), key, IdempotencyStatusInProgress, leaseEpoch)
+	for attempt := 0; attempt < 3; attempt++ {
+		_, err = s.pool.Exec(ctx, `
+			UPDATE tool_idempotency
+			SET status = $1, result = $2, lease_expires_at_ms = 0, updated_at_ms = $3
+			WHERE idempotency_key = $4 AND status = $5 AND lease_epoch = $6
+		`, IdempotencyStatusCompleted, raw, s.now().UnixMilli(), key, IdempotencyStatusInProgress, leaseEpoch)
+		if err == nil || !isTransientPGConnError(err) || ctx.Err() != nil {
+			return err
+		}
+		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+	}
 	return err
 }
 
@@ -210,13 +245,20 @@ func (s *PostgresStore) RecordAudit(ctx context.Context, entry AuditEntry) error
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
 	}
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO tool_audit_logs (
-			id, tenant_id, agent_id, session_id, turn_id, tool_call_id, idempotency_key,
-			tool_name, arguments, status, output_preview, error, duration_ms, created_at_ms
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-	`, entry.ID, entry.TenantID, entry.AgentID, entry.SessionID, entry.TurnID, entry.ToolCallID, entry.IdempotencyKey,
-		entry.ToolName, args, entry.Status, entry.OutputPreview, entry.Error, entry.DurationMs, entry.CreatedAtMs)
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		_, err = s.pool.Exec(ctx, `
+			INSERT INTO tool_audit_logs (
+				id, tenant_id, agent_id, session_id, turn_id, tool_call_id, idempotency_key,
+				tool_name, arguments, status, output_preview, error, duration_ms, created_at_ms
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+		`, entry.ID, entry.TenantID, entry.AgentID, entry.SessionID, entry.TurnID, entry.ToolCallID, entry.IdempotencyKey,
+			entry.ToolName, args, entry.Status, entry.OutputPreview, entry.Error, entry.DurationMs, entry.CreatedAtMs)
+		if err == nil || !isTransientPGConnError(err) || ctx.Err() != nil {
+			return err
+		}
+		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+	}
 	return err
 }
 
