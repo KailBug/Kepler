@@ -64,20 +64,22 @@ type Options struct {
 
 // Provider implements sandbox.Provider on top of Docker Engine with optional gVisor (runsc) runtime.
 type Provider struct {
-	runner         CommandRunner
-	defaultRuntime string
-	defaultImage   string
+	prefix            []string
+	runner            CommandRunner
+	defaultRuntime    string
+	defaultImage      string
 	maxOutputBytes    int
 	maxWorkspaceBytes int64
 	defaultTimeout    time.Duration
-	labels         map[string]string
-	now            func() time.Time
+	labels            map[string]string
+	now               func() time.Time
 }
 
 var (
-	_ sandbox.Provider        = (*Provider)(nil)
-	_ sandbox.ContainerLister = (*Provider)(nil)
-	_ sandbox.HealthChecker   = (*Provider)(nil)
+	_ sandbox.Provider            = (*Provider)(nil)
+	_ sandbox.ContainerLister     = (*Provider)(nil)
+	_ sandbox.HealthChecker       = (*Provider)(nil)
+	_ sandbox.InteractiveExecutor = (*Provider)(nil)
 )
 
 func New(opts Options) *Provider {
@@ -85,9 +87,10 @@ func New(opts Options) *Provider {
 	if len(prefix) == 0 {
 		prefix = []string{"docker"}
 	}
+	copiedPrefix := append([]string(nil), prefix...)
 	runner := opts.Runner
 	if runner == nil {
-		runner = &execRunner{prefix: append([]string(nil), prefix...)}
+		runner = &execRunner{prefix: copiedPrefix}
 	}
 	img := opts.DefaultImage
 	if img == "" {
@@ -114,6 +117,7 @@ func New(opts Options) *Provider {
 		labels = maps.Clone(opts.Labels)
 	}
 	return &Provider{
+		prefix:            copiedPrefix,
 		runner:            runner,
 		defaultRuntime:    opts.DefaultRuntime,
 		defaultImage:      img,
@@ -227,6 +231,70 @@ func (p *Provider) Exec(ctx context.Context, lease sandbox.Lease, req sandbox.Ex
 		return res, fmt.Errorf("docker exec: %w", err)
 	}
 	return res, nil
+}
+
+// StartInteractive launches a persistent interactive process with bidirectional stdio pipes inside lease.
+func (p *Provider) StartInteractive(ctx context.Context, lease sandbox.Lease, req sandbox.ExecRequest) (sandbox.InteractiveSession, error) {
+	if lease.ID == "" {
+		return nil, errors.New("sandbox lease ID is required")
+	}
+	if len(req.Command) == 0 {
+		return nil, errors.New("sandbox interactive command is required")
+	}
+	interactiveReq := req
+	interactiveReq.Stdin = "1" // ensure `docker exec -i` keeps stdin open
+	execArgs := buildExecArgs(lease.ID, interactiveReq)
+
+	fullArgs := make([]string, 0, len(p.prefix)-1+len(execArgs))
+	fullArgs = append(fullArgs, p.prefix[1:]...)
+	fullArgs = append(fullArgs, execArgs...)
+
+	cmd := exec.CommandContext(ctx, p.prefix[0], fullArgs...)
+	cmd.WaitDelay = 2 * time.Second
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("docker interactive stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("docker interactive stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("docker interactive stderr pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("docker interactive start: %w", err)
+	}
+	return &dockerInteractiveSession{
+		cmd:    cmd,
+		stdin:  stdin,
+		stdout: stdout,
+		stderr: stderr,
+	}, nil
+}
+
+type dockerInteractiveSession struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+	stderr io.ReadCloser
+}
+
+func (s *dockerInteractiveSession) Stdin() io.WriteCloser { return s.stdin }
+func (s *dockerInteractiveSession) Stdout() io.ReadCloser { return s.stdout }
+func (s *dockerInteractiveSession) Stderr() io.ReadCloser { return s.stderr }
+func (s *dockerInteractiveSession) Wait() error           { return s.cmd.Wait() }
+func (s *dockerInteractiveSession) Kill() error {
+	_ = s.stdin.Close()
+	if s.cmd.Process != nil {
+		return s.cmd.Process.Kill()
+	}
+	return nil
 }
 
 // SyncWorkspace streams a read-only snapshot of hostDir into the container's writable tmpfs
