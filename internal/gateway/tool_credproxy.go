@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -18,6 +21,11 @@ import (
 const (
 	defaultProxyTimeout  = 15 * time.Second
 	maxProxyResponseSize = 64 * 1024
+)
+
+var (
+	awsIPv6MetadataAddr = netip.MustParseAddr("fd00:ec2::254")
+	aliyunMetadataAddr  = netip.MustParseAddr("100.100.100.200")
 )
 
 // CredentialBinding binds a logical service name to an upstream BaseURL and a gateway-managed secret.
@@ -57,6 +65,9 @@ func RegisterCredentialProxyTool(gw *Gateway, opts CredentialProxyOptions) error
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			return fmt.Errorf("credential binding %q has invalid baseUrl %q", b.Name, b.BaseURL)
 		}
+		if err := rejectCloudMetadataHost(parsed.Hostname()); err != nil {
+			return fmt.Errorf("credential binding %q rejected: %w", b.Name, err)
+		}
 		if b.HeaderName == "" {
 			b.HeaderName = "Authorization"
 			if b.HeaderPrefix == "" {
@@ -81,10 +92,7 @@ func RegisterCredentialProxyTool(gw *Gateway, opts CredentialProxyOptions) error
 	}
 	sort.Strings(targetNames)
 
-	client := opts.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: defaultProxyTimeout}
-	}
+	client := buildHardenedProxyClient(opts.HTTPClient)
 
 	schemaObj := map[string]any{
 		"type": "object",
@@ -186,24 +194,152 @@ func RegisterCredentialProxyTool(gw *Gateway, opts CredentialProxyOptions) error
 	})
 }
 
-// resolveSafeTargetURL ensures the relative path cannot escape the bound upstream host/scheme (prevents SSRF).
+func buildHardenedProxyClient(base *http.Client) *http.Client {
+	var cp http.Client
+	if base != nil {
+		cp = *base
+	}
+	if cp.Timeout <= 0 {
+		cp.Timeout = defaultProxyTimeout
+	}
+	if cp.Transport == nil {
+		dialer := &net.Dialer{Timeout: 10 * time.Second}
+		cp.Transport = &http.Transport{
+			Proxy: nil, // do not allow ambient HTTP_PROXY env vars to reroute credentialed requests
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				if err := rejectCloudMetadataHost(host); err != nil {
+					return nil, err
+				}
+				ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+				if err != nil {
+					return nil, err
+				}
+				for _, ip := range ips {
+					if isCloudMetadataIP(ip.Unmap()) {
+						return nil, fmt.Errorf("ssrf blocked: resolved address %s for host %q is a cloud metadata endpoint", ip, host)
+					}
+				}
+				if len(ips) == 0 {
+					return nil, fmt.Errorf("no IP addresses resolved for %q", host)
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].Unmap().String(), port))
+			},
+		}
+	}
+
+	origCheck := cp.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("stopped after 5 redirects")
+		}
+		if err := rejectCloudMetadataHost(req.URL.Hostname()); err != nil {
+			return err
+		}
+		if len(via) > 0 {
+			origin := via[0].URL
+			if req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) {
+				return fmt.Errorf("cross-origin redirect from %s to %s is forbidden", origin.Host, req.URL.Host)
+			}
+		}
+		if origCheck != nil {
+			return origCheck(req, via)
+		}
+		return nil
+	}
+	return &cp
+}
+
+func rejectCloudMetadataHost(host string) error {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return errors.New("empty target host")
+	}
+	switch h {
+	case "metadata.google.internal", "metadata.goog", "metadata", "instance-data":
+		return fmt.Errorf("ssrf blocked: cloud metadata hostname %q is forbidden", host)
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		if isCloudMetadataIP(ip.Unmap()) {
+			return fmt.Errorf("ssrf blocked: cloud metadata IP %s is forbidden", ip)
+		}
+	}
+	return nil
+}
+
+func isCloudMetadataIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	// Link-local IPv4 169.254.0.0/16 (AWS/GCP/Azure/OpenStack/DigitalOcean IMDS) & IPv6 fe80::/10
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	// AWS IPv6 IMDS (fd00:ec2::254) and Alibaba Cloud IMDS (100.100.100.200)
+	if ip == awsIPv6MetadataAddr || ip == aliyunMetadataAddr {
+		return true
+	}
+	return false
+}
+
+// resolveSafeTargetURL ensures the relative path cannot escape the bound upstream host, scheme,
+// or BaseURL path prefix (prevents SSRF and path traversal).
 func resolveSafeTargetURL(baseURL, relPath string) (string, error) {
 	if !strings.HasPrefix(relPath, "/") || strings.HasPrefix(relPath, "//") {
 		return "", fmt.Errorf("path must start with a single '/': %q", relPath)
 	}
-	if strings.Contains(relPath, "@") || strings.Contains(relPath, "\\") {
+	if strings.ContainsAny(relPath, "@\\\r\n\x00") {
 		return "", fmt.Errorf("invalid characters in path: %q", relPath)
 	}
 	base, err := url.Parse(baseURL)
 	if err != nil {
 		return "", err
 	}
-	joined, err := url.Parse(baseURL + relPath)
+	if err := rejectCloudMetadataHost(base.Hostname()); err != nil {
+		return "", err
+	}
+
+	relParsed, err := url.Parse(relPath)
 	if err != nil {
 		return "", fmt.Errorf("invalid path %q: %w", relPath, err)
 	}
-	if joined.Scheme != base.Scheme || joined.Host != base.Host {
+	if relParsed.Scheme != "" || relParsed.Host != "" || relParsed.Opaque != "" {
+		return "", fmt.Errorf("path %q must be relative to bound host %q", relPath, base.Host)
+	}
+
+	// Reject dot-dot traversal segments in both raw and percent-decoded path representations.
+	for _, candidate := range []string{relParsed.Path, relParsed.EscapedPath()} {
+		decoded, unescErr := url.PathUnescape(candidate)
+		if unescErr != nil {
+			return "", fmt.Errorf("invalid percent-encoding in path %q: %w", relPath, unescErr)
+		}
+		for _, seg := range strings.Split(decoded, "/") {
+			if seg == ".." || seg == "." {
+				return "", fmt.Errorf("path traversal segment %q is forbidden in %q", seg, relPath)
+			}
+		}
+	}
+
+	basePath := strings.TrimRight(base.Path, "/")
+	cleanRel := path.Clean(relParsed.Path)
+	if !strings.HasPrefix(cleanRel, "/") {
+		cleanRel = "/" + cleanRel
+	}
+
+	out := *base
+	out.Path = basePath + cleanRel
+	out.RawPath = ""
+	out.RawQuery = relParsed.RawQuery
+	out.Fragment = ""
+
+	if out.Scheme != base.Scheme || !strings.EqualFold(out.Host, base.Host) {
 		return "", fmt.Errorf("path %q attempts to escape target host %q", relPath, base.Host)
 	}
-	return joined.String(), nil
+	if basePath != "" && out.Path != basePath && !strings.HasPrefix(out.Path, basePath+"/") {
+		return "", fmt.Errorf("path %q attempts to escape base path %q", relPath, basePath)
+	}
+	return out.String(), nil
 }
