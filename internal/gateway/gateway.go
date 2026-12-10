@@ -591,6 +591,11 @@ func (g *Gateway) CallTool(ctx context.Context, toolName string, call CallContex
 	if stopRenew != nil {
 		stopRenew()
 	}
+	// Never cache a cancellation-induced tool error as a completed idempotent result;
+	// abort the reservation so the failover worker can cleanly execute the side effect once.
+	if execErr == nil && res.IsError && ctx.Err() != nil {
+		execErr = ctx.Err()
+	}
 	durationMs := time.Since(start).Milliseconds()
 
 	if execErr != nil {
