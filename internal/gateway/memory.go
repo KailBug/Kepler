@@ -173,6 +173,12 @@ func (s *MemoryStore) ListAuditLogs(_ context.Context, filter AuditFilter) ([]Au
 	var out []AuditEntry
 	for i := len(s.audit) - 1; i >= 0; i-- {
 		e := s.audit[i]
+		if filter.TenantID != "" && e.TenantID != filter.TenantID {
+			continue
+		}
+		if filter.AgentID != "" && e.AgentID != filter.AgentID {
+			continue
+		}
 		if filter.SessionID != "" && e.SessionID != filter.SessionID {
 			continue
 		}
