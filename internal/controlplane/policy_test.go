@@ -3,7 +3,9 @@ package controlplane
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseAndEvaluatePolicy(t *testing.T) {
@@ -45,5 +47,209 @@ tools:
 
 	if _, err := ParsePolicy([]byte(`tools: { bad: { effect: explode } }`)); err == nil {
 		t.Fatal("expected error for invalid effect")
+	}
+}
+
+func TestParseUpstreamsAndNamespacedEvaluation(t *testing.T) {
+	yamlText := `
+default_effect: allow
+
+upstreams:
+  - name: github
+    transport: http
+    url: "https://mcp.internal.example/github/mcp"
+    headers:
+      Authorization: "Bearer ghp_secret_token"
+    timeout: 20s
+
+  - name: fs
+    transport: stdio
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+    env:
+      FS_MODE: "readonly"
+    sandbox: true
+    sandbox_image: "node:22-alpine"
+
+  - name: legacy_demo
+    transport: http
+    url: "http://127.0.0.1:9100/mcp"
+    disabled: true
+
+tools:
+  github.*:
+    effect: require_approval
+    reason: "GitHub mutations require human review by default"
+  github.search_issues:
+    effect: allow
+  github.delete_repository:
+    effect: deny
+    reason: "Repository deletion is prohibited"
+  fs.write_file:
+    effect: require_approval
+    reason: "Writing files via fs MCP server requires approval"
+`
+	p, err := ParsePolicy([]byte(yamlText))
+	if err != nil {
+		t.Fatalf("ParsePolicy: %v", err)
+	}
+
+	upstreams := p.ConfiguredUpstreams()
+	if len(upstreams) != 3 {
+		t.Fatalf("len(upstreams) = %d, want 3", len(upstreams))
+	}
+
+	gh := upstreams[0]
+	if gh.Name != "github" || gh.Transport != UpstreamTransportHTTP || gh.Timeout != 20*time.Second {
+		t.Fatalf("unexpected github upstream: %+v", gh)
+	}
+	if gh.Headers["Authorization"] != "Bearer ghp_secret_token" {
+		t.Fatalf("unexpected github headers: %+v", gh.Headers)
+	}
+
+	fsUp := upstreams[1]
+	if fsUp.Name != "fs" || fsUp.Transport != UpstreamTransportStdio || fsUp.Command != "npx" {
+		t.Fatalf("unexpected fs upstream: %+v", fsUp)
+	}
+	if fsUp.Timeout != DefaultUpstreamTimeout {
+		t.Fatalf("fs default timeout = %v, want %v", fsUp.Timeout, DefaultUpstreamTimeout)
+	}
+	if !fsUp.Sandbox || fsUp.SandboxImage != "node:22-alpine" {
+		t.Fatalf("expected sandbox=true with image, got %+v", fsUp)
+	}
+
+	if !upstreams[2].Disabled {
+		t.Fatalf("expected legacy_demo disabled=true")
+	}
+
+	// Defensive copy check
+	upstreams[0].Headers["Authorization"] = "mutated"
+	if p.ConfiguredUpstreams()[0].Headers["Authorization"] != "Bearer ghp_secret_token" {
+		t.Fatal("ConfiguredUpstreams did not return a defensive copy")
+	}
+
+	// Precedence: exact "upstream.tool" > "upstream.*" > default_effect
+	if d := p.EvaluateTool("github.search_issues"); d.Effect != EffectAllow {
+		t.Fatalf("github.search_issues = %+v, want allow (exact override)", d)
+	}
+	if d := p.EvaluateTool("github.create_issue"); d.Effect != EffectRequireApproval || !strings.Contains(d.Reason, "GitHub") {
+		t.Fatalf("github.create_issue = %+v, want require_approval (wildcard)", d)
+	}
+	if d := p.EvaluateTool("github.delete_repository"); d.Effect != EffectDeny {
+		t.Fatalf("github.delete_repository = %+v, want deny (exact override)", d)
+	}
+	if d := p.EvaluateTool("fs.read_file"); d.Effect != EffectAllow {
+		t.Fatalf("fs.read_file = %+v, want allow (default_effect)", d)
+	}
+	if d := p.EvaluateTool("fs.write_file"); d.Effect != EffectRequireApproval {
+		t.Fatalf("fs.write_file = %+v, want require_approval", d)
+	}
+}
+
+func TestNamespaceToolHelpers(t *testing.T) {
+	if got := NamespaceTool("github", "list_prs"); got != "github.list_prs" {
+		t.Fatalf("NamespaceTool = %q, want github.list_prs", got)
+	}
+	u, tool, ok := SplitNamespacedTool("github.list_prs")
+	if !ok || u != "github" || tool != "list_prs" {
+		t.Fatalf("SplitNamespacedTool(github.list_prs) = (%q, %q, %v)", u, tool, ok)
+	}
+	// Remote tool names with sub-dots stay intact on the tool side
+	u, tool, ok = SplitNamespacedTool("k8s.pods.list")
+	if !ok || u != "k8s" || tool != "pods.list" {
+		t.Fatalf("SplitNamespacedTool(k8s.pods.list) = (%q, %q, %v)", u, tool, ok)
+	}
+	for _, invalid := range []string{"python_exec", ".leading", "trailing.", "bad name.tool", ""} {
+		if _, _, ok := SplitNamespacedTool(invalid); ok {
+			t.Fatalf("expected SplitNamespacedTool(%q) to return ok=false", invalid)
+		}
+	}
+}
+
+func TestUpstreamValidationErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "missing name",
+			yaml: `upstreams: [{ transport: http, url: "http://127.0.0.1:8080/mcp" }]`,
+			want: "upstream name is required",
+		},
+		{
+			name: "invalid name with dot",
+			yaml: `upstreams: [{ name: "git.hub", transport: http, url: "http://127.0.0.1:8080/mcp" }]`,
+			want: "invalid upstream name",
+		},
+		{
+			name: "duplicate name",
+			yaml: `
+upstreams:
+  - { name: "dup", transport: http, url: "http://127.0.0.1:8081/mcp" }
+  - { name: "dup", transport: stdio, command: "echo" }
+`,
+			want: "duplicate upstream name",
+		},
+		{
+			name: "unsupported transport",
+			yaml: `upstreams: [{ name: "x", transport: grpc, url: "http://127.0.0.1:8080" }]`,
+			want: "unsupported transport",
+		},
+		{
+			name: "http missing url",
+			yaml: `upstreams: [{ name: "x", transport: http }]`,
+			want: "url is required",
+		},
+		{
+			name: "http invalid scheme",
+			yaml: `upstreams: [{ name: "x", transport: http, url: "ftp://example.com/mcp" }]`,
+			want: "invalid url",
+		},
+		{
+			name: "http with command",
+			yaml: `upstreams: [{ name: "x", transport: http, url: "http://127.0.0.1:8080/mcp", command: "node" }]`,
+			want: "command/args cannot be set",
+		},
+		{
+			name: "http with sandbox",
+			yaml: `upstreams: [{ name: "x", transport: http, url: "http://127.0.0.1:8080/mcp", sandbox: true }]`,
+			want: "sandbox options are only supported for stdio",
+		},
+		{
+			name: "stdio missing command",
+			yaml: `upstreams: [{ name: "x", transport: stdio }]`,
+			want: "command is required",
+		},
+		{
+			name: "stdio with url",
+			yaml: `upstreams: [{ name: "x", transport: stdio, command: "node", url: "http://127.0.0.1:8080" }]`,
+			want: "url/headers cannot be set",
+		},
+		{
+			name: "stdio sandbox_image without sandbox",
+			yaml: `upstreams: [{ name: "x", transport: stdio, command: "python3", sandbox_image: "python:3.12-alpine" }]`,
+			want: "sandbox_image requires sandbox: true",
+		},
+		{
+			name: "negative timeout",
+			yaml: `upstreams: [{ name: "x", transport: stdio, command: "python3", timeout: -5s }]`,
+			want: "timeout must be non-negative",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParsePolicy([]byte(tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ParsePolicy error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+
+	// Ensure deploy/policy.example.yaml parses cleanly.
+	examplePath := filepath.Join("..", "..", "deploy", "policy.example.yaml")
+	if _, err := LoadPolicyFile(examplePath); err != nil {
+		t.Fatalf("LoadPolicyFile(%s): %v", examplePath, err)
 	}
 }
