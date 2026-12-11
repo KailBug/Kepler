@@ -15,29 +15,25 @@ Kepler 卡位现代开源 Agent 基础设施栈中的 **行动与执行层（Dur
 - [x] **MCP 安全网关与 gVisor 强隔离沙箱**：落地 `/mcp` Streamable HTTP 网关、`http_proxy` 凭证隔离代理（BaseURL 绑定、SSRF 拦截、`[REDACTED]` 自动脱敏）、声明式 YAML 治理策略（`allow / require_approval / deny`）、全量 PostgreSQL 审计日志，以及基于 `SandboxProvider` + Docker/gVisor (`runsc`) 的断网只读 `python_exec` 沙箱。
 - [x] **跨语言可观测与控制面三视图**：双端落地 OpenTelemetry W3C `traceparent` 单 `trace_id` Jaeger 火焰图；构建并由 `keplerd` 单端口托管 Control Plane Console（`Sessions` / `Workers` / `Gateway & Audit`）。
 
-### 2. `Month-2（W1–W4）`：状态机边界、多实例与 Warm Pool 深水区（已完成 19/30 步）
+### 2. `v0.2.0`（Stage 1 / Month-2 全量 30/30 步已完成）：多实例、Warm Pool、上游 MCP 攻防与混沌验收
 
 - [x] **M2-W1 严密化边界状态机**：落地 Task `attempts / max_attempts` 自动重试与死信（Dead-Letter）、悬挂 `in_progress` 幂等锁超时接管与定期清理，以及用户 `Cancel` 信号跨进程贯通 TS Worker `AbortController` 与 MCP `notifications/cancelled`。
 - [x] **M2-W2 Mock LLM 与通用模型容错适配**：在 Go 端实现 OpenAI 兼容的 `cmd/kepler-mockllm`（YAML 剧本引擎、确定性种子故障注入、OTel/Prometheus 暴露与 Compose `mockllm` profile）；在 Harness 侧抽出 `@kepler/llm-openai` 通用容错适配器（429/5xx 指数退避、`Retry-After`、畸形 SSE/截断参数防护）。
 - [x] **M2-W3 多实例水平扩展**：抽象 `runtime.Notifier`，落地基于 PostgreSQL `LISTEN/NOTIFY` 的跨实例实时事件总线（含空闲保活、指数退避重连与全量追赶补偿）；双 `keplerd` 实例实测跨节点 SSE 延迟 **P50 = 8.35ms / P99 = 11.04ms**，并发任务抢占 `0` 重复。
 - [x] **M2-W4 gVisor Warm Pool 与 Session Workspace**：落地多 `Spec` 分桶预热池装饰器（`MinIdle` 异步补池、`MaxTotal` 背压、用完即焚）、孤儿容器自愈 Reaper（多实例标签隔离、TTL 轮换、健康驱逐、强杀重启 `0` 残留）、`Workspace` 持久化状态机（`created -> bound -> archived -> deleted`）与 `SyncWorkspace` 快照注入，并暴露 OTel Metrics 与 `/api/v1/status` 水位。原生 Linux 实测 gVisor `runsc` 端到端 **P50 从 `1151.8ms` 降至 `109.6ms`（10.5x 提速）**，`runc` **9.3x 提速**（详见 [reports/warm-pool.md](./reports/warm-pool.md)）。
+- [x] **M2-W5 上游 MCP 代理、RBAC 与 36 项安全攻防矩阵**：支持策略声明聚合外部 **Streamable HTTP** 与本地/容器沙箱托管 **`stdio`** 上游 MCP Server（`<upstream>.<tool>` 命名空间、`notifications/cancelled` 透传、崩溃退避重启与自动密钥脱敏）；落地 `migrations/006_rbac_audit.sql`、常量时间令牌认证防伪造与 `tenant × agent_id × tool` 细粒度 RBAC；加固 `http_proxy` 阻断 `30x` 开放重定向、路径穿越与云 IMDS/DNS Rebinding；自动化安全回归集 [test/security/security_test.go](../test/security/security_test.go) 在网关 + `runc` + gVisor `runsc` 实测 **36 / 36（100%）攻击拦截**（详见 [reports/security.md](./reports/security.md)）。
+- [x] **M2-W6 `keplerctl`、高并发混沌压测与 `v0.2.0` 发布**：实现 `cmd/keplerctl`（`status / sessions / chaos run`）、并发 50+ 长任务编排器与 PCG 固定种子故障注入器（Worker `SIGKILL`、双 `keplerd` 滚动重启、PG 断连、Mock LLM 429/5xx/断流/畸形 JSON）及 7 项形式化不变量校验器（含运行期 PG 实时单活跃租约采样）。4 组场景累计 **210 / 210 会话完成、420 / 420 外部副作用零重复/零漏执行、事件 `seq` 100% 连续无洞、98 次实时租约采样 0 违规、断点恢复率 100%**（详见 [reports/chaos.md](./reports/chaos.md)），全仓 `go test -race`、PG 16 集成与双实例 E2E 全绿通过。
 
 ---
 
 ## 二、7 个月四阶段主线规划（Confirmed 4-Stage Roadmap）
 
-### Stage 1（第 1 个月）：收官 Month-2 —— 上游 MCP 网关、攻防测试集与混沌压测（`v0.2.0`）
+### Stage 1（第 1 个月）：收官 Month-2 —— 上游 MCP 网关、攻防测试集与混沌压测（`v0.2.0` ✅ 已完成）
 
-把已在途的 Month-2 后两周硬骨头全部交付，凑齐「性能 + 安全攻防 + 混沌容错」三份可复现量化报告：
+已全部交付 Month-2 全量 30 步，产齐「性能 + 安全攻防 + 混沌容错」三份可复现量化报告：
 
-- [ ] **M2-W5 上游 MCP 代理、细粒度 RBAC 与安全攻防测试集**
-  - 支持在策略配置中声明并代理聚合外部 **Streamable HTTP** 与本地 **`stdio`** 上游 MCP Server（`tools/list` 命名空间聚合、`tools/call` 统一纳入策略、幂等、脱敏、审计与 `traceparent` 链路）。
-  - 引入调用方身份（`tenant / agentId`）与细粒度 RBAC 策略匹配，并在审计日志中记录责任主体。
-  - 建立自动化安全攻击回归测试集（`test/security/`）：覆盖网络外联探测、挂载/`/proc`/`ptrace` 容器逃逸、OOM 内存炸弹、Fork 炸弹、执行超时、环境变量密钥探测与云元数据 SSRF，确保高危攻击拦截率 **100%**。
-- [ ] **M2-W6 50+ 并发混沌压测与 `v0.2.0` 发布**
-  - 实现 `cmd/keplerctl` 命令行工具（`status` / `sessions` / `chaos`）。
-  - 构建确定性混沌压测编排器（`internal/chaos/`）：拉起多 Harness Worker + `kepler-mockllm`，在 **50+ 并发长任务**下按随机种子注入 Worker `kill -9`、`keplerd` 重启及 LLM 429/断流/畸形响应。
-  - 落地自动化不变量校验器并输出 [docs/reports/chaos.md](./reports/chaos.md)：验证 **任务 100% 断点恢复、外部副作用工具 0 次重复执行、会话事件 `seq` 100% 连续无断号**，通过全量 `-race` 回归并打标 `v0.2.0`。
+- [x] **M2-W5 上游 MCP 代理、细粒度 RBAC 与安全攻防测试集**（见 [docs/reports/security.md](./reports/security.md)）
+- [x] **M2-W6 50+ 并发混沌压测与 `v0.2.0` 发布**（见 [docs/reports/chaos.md](./reports/chaos.md)）
 
 ---
 
