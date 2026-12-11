@@ -207,22 +207,66 @@ type SideEffectStats struct {
 	HitCounts     map[string]int `json:"hitCounts,omitempty"`
 }
 
+// DBInvariantSnapshot captures direct PostgreSQL invariant checks scoped to the sessions in a chaos run.
+type DBInvariantSnapshot struct {
+	TotalTasks              int   `json:"totalTasks"`
+	NonTerminalTasks        int   `json:"nonTerminalTasks"`
+	ActiveLeasedTasks       int   `json:"activeLeasedTasks"`
+	DuplicateActiveLeases   int   `json:"duplicateActiveLeases"`
+	LiveLeaseSamples        int   `json:"liveLeaseSamples"`
+	LiveLeaseViolations     int   `json:"liveLeaseViolations"`
+	EventSeqViolations      int   `json:"eventSeqViolations"`
+	PendingIdempotencyLocks int   `json:"pendingIdempotencyLocks"`
+	CompletedIdempotency    int   `json:"completedIdempotency"`
+	RecoveredTasks          int   `json:"recoveredTasks"`
+	MaxLeaseEpoch           int64 `json:"maxLeaseEpoch"`
+}
+
+// LatencyStats summarizes end-to-end session completion latencies in milliseconds.
+type LatencyStats struct {
+	Count int   `json:"count"`
+	MinMs int64 `json:"minMs"`
+	P50Ms int64 `json:"p50Ms"`
+	P95Ms int64 `json:"p95Ms"`
+	P99Ms int64 `json:"p99Ms"`
+	MaxMs int64 `json:"maxMs"`
+}
+
+// InvariantCheck records the pass/fail result of one formal chaos invariant.
+type InvariantCheck struct {
+	Name    string   `json:"name"`
+	Passed  bool     `json:"passed"`
+	Summary string   `json:"summary"`
+	Details []string `json:"details,omitempty"`
+}
+
+// VerificationReport aggregates all formal invariant checks and recovery metrics for a RunResult.
+type VerificationReport struct {
+	Passed           bool             `json:"passed"`
+	Checks           []InvariantCheck `json:"checks"`
+	Latency          LatencyStats     `json:"latency"`
+	FailoverSessions int              `json:"failoverSessions"`
+	RecoveryRatePct  float64          `json:"recoveryRatePct"`
+}
+
 // RunResult is the complete, JSON-serializable telemetry bundle returned by Orchestrator.Run.
 type RunResult struct {
-	Config          Config           `json:"config"`
-	StartedAtMs     int64            `json:"startedAtMs"`
-	FinishedAtMs    int64            `json:"finishedAtMs"`
-	DurationMs      int64            `json:"durationMs"`
-	CompletedCount  int              `json:"completedCount"`
-	FailedCount     int              `json:"failedCount"`
-	DeadLetterCount int              `json:"deadLetterCount"`
-	TimedOutCount   int              `json:"timedOutCount"`
-	LLMRequests     int64            `json:"llmRequests"`
-	LLMFaults       map[string]int64 `json:"llmFaults,omitempty"`
-	WorkerKills     int              `json:"workerKills"`
-	KeplerdRestarts int              `json:"keplerdRestarts"`
-	PGDisconnects   int              `json:"pgDisconnects"`
-	Faults          []FaultEvent     `json:"faults,omitempty"`
-	SideEffects     SideEffectStats  `json:"sideEffects"`
-	Sessions        []SessionOutcome `json:"sessions"`
+	Config          Config               `json:"config"`
+	StartedAtMs     int64                `json:"startedAtMs"`
+	FinishedAtMs    int64                `json:"finishedAtMs"`
+	DurationMs      int64                `json:"durationMs"`
+	CompletedCount  int                  `json:"completedCount"`
+	FailedCount     int                  `json:"failedCount"`
+	DeadLetterCount int                  `json:"deadLetterCount"`
+	TimedOutCount   int                  `json:"timedOutCount"`
+	LLMRequests     int64                `json:"llmRequests"`
+	LLMFaults       map[string]int64     `json:"llmFaults,omitempty"`
+	WorkerKills     int                  `json:"workerKills"`
+	KeplerdRestarts int                  `json:"keplerdRestarts"`
+	PGDisconnects   int                  `json:"pgDisconnects"`
+	Faults          []FaultEvent         `json:"faults,omitempty"`
+	SideEffects     SideEffectStats      `json:"sideEffects"`
+	Sessions        []SessionOutcome     `json:"sessions"`
+	DBAudit         *DBInvariantSnapshot `json:"dbAudit,omitempty"`
+	Verification    *VerificationReport  `json:"verification,omitempty"`
 }
