@@ -181,11 +181,11 @@ func (o *Orchestrator) Run(parentCtx context.Context) (*RunResult, error) {
 	}
 	o.mockBaseURL = "http://" + o.mockSrv.Addr() + "/v1"
 
-	// 4. Optional PG pool for pg_disconnect fault injection
-	if o.cfg.StoreBackend == "postgres" && o.cfg.PGDisconnectInterval > 0 && o.cfg.PGDisconnectProb > 0 {
+	// 4. Optional PG pool for pg_disconnect fault injection and direct DB invariant auditing
+	if o.cfg.StoreBackend == "postgres" {
 		pgPool, err := pgxpool.New(runCtx, o.cfg.DatabaseURL)
 		if err != nil {
-			return nil, fmt.Errorf("connect postgres for chaos injector: %w", err)
+			return nil, fmt.Errorf("connect postgres for chaos audit/injector: %w", err)
 		}
 		o.pgPool = pgPool
 	}
@@ -234,15 +234,26 @@ func (o *Orchestrator) Run(parentCtx context.Context) (*RunResult, error) {
 	}
 	o.cfg.Logger.Info("chaos harness workers online", "workers", o.cfg.Workers)
 
-	// 7. Start background Fault Injector while workload runs
+	// 7. Start background Fault Injector and live single-lease auditor while workload runs
 	faultCtx, cancelFaults := context.WithCancel(runCtx)
 	injector := NewInjector(o.cfg, o)
-	var injWG sync.WaitGroup
+	var (
+		injWG               sync.WaitGroup
+		liveLeaseSamples    atomic.Int64
+		liveLeaseViolations atomic.Int64
+	)
 	injWG.Add(1)
 	go func() {
 		defer injWG.Done()
 		injector.Run(faultCtx)
 	}()
+	if o.pgPool != nil {
+		injWG.Add(1)
+		go func() {
+			defer injWG.Done()
+			o.sampleLiveLeaseInvariant(faultCtx, &liveLeaseSamples, &liveLeaseViolations)
+		}()
+	}
 
 	// 8. Submit N concurrent sessions and track until all reach terminal state or timeout
 	sessions, expectedKeys, submitErr := o.submitAndAwaitSessions(runCtx, lbURL)
@@ -253,6 +264,13 @@ func (o *Orchestrator) Run(parentCtx context.Context) (*RunResult, error) {
 
 	finishedAt := time.Now()
 	faultEvents, workerKills, keplerdRestarts, pgDisconnects := injector.Snapshot()
+
+	var dbAudit *DBInvariantSnapshot
+	if o.pgPool != nil {
+		auditCtx, cancelAudit := context.WithTimeout(context.Background(), 10*time.Second)
+		dbAudit = o.collectDBAudit(auditCtx, sessions, int(liveLeaseSamples.Load()), int(liveLeaseViolations.Load()))
+		cancelAudit()
+	}
 
 	res := &RunResult{
 		Config:          o.cfg,
@@ -267,6 +285,7 @@ func (o *Orchestrator) Run(parentCtx context.Context) (*RunResult, error) {
 		Faults:          faultEvents,
 		SideEffects:     o.counter.Stats(expectedKeys),
 		Sessions:        sessions,
+		DBAudit:         dbAudit,
 	}
 	for _, s := range sessions {
 		switch s.TerminalStatus {
@@ -280,6 +299,8 @@ func (o *Orchestrator) Run(parentCtx context.Context) (*RunResult, error) {
 			res.FailedCount++
 		}
 	}
+	report := Verify(res)
+	res.Verification = &report
 	return res, submitErr
 }
 
@@ -507,6 +528,97 @@ func (o *Orchestrator) DisconnectPG(ctx context.Context, _ *rand.Rand) (string, 
 		return "", "", false, nil
 	}
 	return "postgres", fmt.Sprintf("terminated %d backend connection(s)", terminated), true, nil
+}
+
+func (o *Orchestrator) sampleLiveLeaseInvariant(ctx context.Context, samples, violations *atomic.Int64) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			var dup int
+			err := o.pgPool.QueryRow(qCtx, `
+				SELECT count(*) FROM (
+					SELECT session_id
+					FROM tasks
+					WHERE status = 'leased'
+					GROUP BY session_id
+					HAVING count(*) > 1
+				) t
+			`).Scan(&dup)
+			cancel()
+			if err == nil {
+				samples.Add(1)
+				if dup > 0 {
+					violations.Add(int64(dup))
+				}
+			}
+		}
+	}
+}
+
+func (o *Orchestrator) collectDBAudit(ctx context.Context, sessions []SessionOutcome, liveSamples, liveViolations int) *DBInvariantSnapshot {
+	sessionIDs := make([]string, 0, len(sessions))
+	for _, s := range sessions {
+		if s.SessionID != "" {
+			sessionIDs = append(sessionIDs, s.SessionID)
+		}
+	}
+	if len(sessionIDs) == 0 {
+		return nil
+	}
+	snap := &DBInvariantSnapshot{
+		LiveLeaseSamples:    liveSamples,
+		LiveLeaseViolations: liveViolations,
+	}
+	if err := o.pgPool.QueryRow(ctx, `
+		SELECT
+			count(*),
+			count(*) FILTER (WHERE status NOT IN ('completed', 'dead_lettered', 'failed', 'cancelled')),
+			count(*) FILTER (WHERE status = 'leased'),
+			count(*) FILTER (WHERE attempts > 1),
+			COALESCE(max(lease_epoch), 0)
+		FROM tasks
+		WHERE session_id = ANY($1)
+	`, sessionIDs).Scan(
+		&snap.TotalTasks,
+		&snap.NonTerminalTasks,
+		&snap.ActiveLeasedTasks,
+		&snap.RecoveredTasks,
+		&snap.MaxLeaseEpoch,
+	); err != nil {
+		o.cfg.Logger.Warn("collectDBAudit tasks query failed", "error", err)
+		return nil
+	}
+	_ = o.pgPool.QueryRow(ctx, `
+		SELECT count(*) FROM (
+			SELECT session_id
+			FROM tasks
+			WHERE session_id = ANY($1) AND status = 'leased'
+			GROUP BY session_id
+			HAVING count(*) > 1
+		) t
+	`, sessionIDs).Scan(&snap.DuplicateActiveLeases)
+	_ = o.pgPool.QueryRow(ctx, `
+		SELECT count(*) FROM (
+			SELECT session_id, count(*) AS cnt, min(seq) AS min_seq, max(seq) AS max_seq
+			FROM events
+			WHERE session_id = ANY($1)
+			GROUP BY session_id
+			HAVING min(seq) <> 1 OR max(seq) <> count(*)
+		) t
+	`, sessionIDs).Scan(&snap.EventSeqViolations)
+	_ = o.pgPool.QueryRow(ctx, `
+		SELECT
+			count(*) FILTER (WHERE status = 'in_progress'),
+			count(*) FILTER (WHERE status = 'completed')
+		FROM tool_idempotency
+		WHERE session_id = ANY($1)
+	`, sessionIDs).Scan(&snap.PendingIdempotencyLocks, &snap.CompletedIdempotency)
+	return snap
 }
 
 // --- Process Lifecycle Helpers ---
