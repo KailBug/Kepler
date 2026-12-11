@@ -311,6 +311,11 @@ func runChaos(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return err
 	}
 
+	if res.Verification == nil {
+		v := chaos.Verify(res)
+		res.Verification = &v
+	}
+
 	if outputJSON != "" {
 		raw, _ := json.MarshalIndent(res, "", "  ")
 		if writeErr := os.WriteFile(outputJSON, raw, 0o644); writeErr != nil {
@@ -327,9 +332,10 @@ func runChaos(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		len(res.SideEffects.DuplicateKeys), len(res.SideEffects.MissingKeys))
 	fmt.Fprintf(stdout, "Faults Injected: workerKills=%d keplerdRestarts=%d pgDisconnects=%d llmFaults=%v\n",
 		res.WorkerKills, res.KeplerdRestarts, res.PGDisconnects, res.LLMFaults)
+	chaos.FormatVerificationTable(stdout, res)
 
-	if res.TimedOutCount > 0 || res.FailedCount > 0 || len(res.SideEffects.DuplicateKeys) > 0 || len(res.SideEffects.MissingKeys) > 0 {
-		return fmt.Errorf("chaos run finished with anomalies (completed=%d/%d, duplicates=%d, missing=%d)",
+	if !res.Verification.Passed {
+		return fmt.Errorf("chaos invariant verification FAILED (completed=%d/%d, duplicates=%d, missing=%d)",
 			res.CompletedCount, len(res.Sessions), len(res.SideEffects.DuplicateKeys), len(res.SideEffects.MissingKeys))
 	}
 	return nil
