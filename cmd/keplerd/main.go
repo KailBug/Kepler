@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,6 +20,8 @@ import (
 	"github.com/KailBug/Kepler/internal/runtime"
 	"github.com/KailBug/Kepler/internal/runtime/memory"
 	"github.com/KailBug/Kepler/internal/runtime/postgres"
+	sqlitestore "github.com/KailBug/Kepler/internal/runtime/sqlite"
+	"github.com/KailBug/Kepler/internal/sqlitedb"
 	"github.com/KailBug/Kepler/internal/telemetry"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -29,6 +32,7 @@ type runtimeModule struct {
 	srv      *api.Server
 	logger   *slog.Logger
 	pool     *pgxpool.Pool
+	sqliteDB *sql.DB
 	store    runtime.Store
 	notifier runtime.Notifier
 	worker   *runtime.WorkerService
@@ -37,6 +41,7 @@ type runtimeModule struct {
 
 func (m *runtimeModule) Name() string        { return "runtime" }
 func (m *runtimeModule) Pool() *pgxpool.Pool { return m.pool }
+func (m *runtimeModule) SQLiteDB() *sql.DB   { return m.sqliteDB }
 func (m *runtimeModule) ResolveSessionAgent(ctx context.Context, sessionID string) string {
 	if m.store == nil || sessionID == "" {
 		return ""
@@ -49,19 +54,40 @@ func (m *runtimeModule) ResolveSessionAgent(ctx context.Context, sessionID strin
 }
 
 func (m *runtimeModule) Start(ctx context.Context) error {
+	storeBackend := strings.ToLower(strings.TrimSpace(m.cfg.StoreBackend))
+	if storeBackend == "" {
+		storeBackend = config.StoreSQLite
+	}
 	notifierBackend := strings.ToLower(strings.TrimSpace(m.cfg.NotifierBackend))
 	if notifierBackend == "" {
 		notifierBackend = config.NotifierLocal
 	}
-	if err := validateNotifierConfig(m.cfg.StoreBackend, notifierBackend); err != nil {
+	if err := validateNotifierConfig(storeBackend, notifierBackend); err != nil {
 		return err
 	}
 
-	switch m.cfg.StoreBackend {
-	case "memory":
+	switch storeBackend {
+	case config.StoreMemory:
 		m.store = memory.New()
 		m.logger.Info("runtime store initialized", "backend", "memory")
-	case "postgres":
+	case config.StoreSQLite:
+		sqlitePath := strings.TrimSpace(m.cfg.SQLitePath)
+		if sqlitePath == "" {
+			sqlitePath = config.DefaultSQLitePath()
+		}
+		db, err := sqlitedb.Open(ctx, sqlitePath)
+		if err != nil {
+			return fmt.Errorf("open sqlite: %w", err)
+		}
+		st := sqlitestore.New(db)
+		if err := st.Migrate(ctx); err != nil {
+			_ = db.Close()
+			return fmt.Errorf("migrate sqlite: %w", err)
+		}
+		m.sqliteDB = db
+		m.store = st
+		m.logger.Info("runtime store initialized", "backend", "sqlite", "path", sqlitePath)
+	case config.StorePostgres:
 		pool, err := pgxpool.New(ctx, m.cfg.DatabaseURL)
 		if err != nil {
 			return fmt.Errorf("connect postgres: %w", err)
@@ -79,7 +105,7 @@ func (m *runtimeModule) Start(ctx context.Context) error {
 		m.store = pgStore
 		m.logger.Info("runtime store initialized", "backend", "postgres")
 	default:
-		return fmt.Errorf("unsupported KEPLER_STORE %q (expected postgres or memory)", m.cfg.StoreBackend)
+		return fmt.Errorf("unsupported KEPLER_STORE %q (expected sqlite, postgres, or memory)", m.cfg.StoreBackend)
 	}
 
 	notifier, err := m.initNotifier(ctx, notifierBackend)
@@ -87,6 +113,10 @@ func (m *runtimeModule) Start(ctx context.Context) error {
 		if m.pool != nil {
 			m.pool.Close()
 			m.pool = nil
+		}
+		if m.sqliteDB != nil {
+			_ = m.sqliteDB.Close()
+			m.sqliteDB = nil
 		}
 		return err
 	}
@@ -163,6 +193,13 @@ func (m *runtimeModule) Stop(ctx context.Context) error {
 	}
 	if m.pool != nil {
 		m.pool.Close()
+		m.pool = nil
+	}
+	if m.sqliteDB != nil {
+		if err := m.sqliteDB.Close(); err != nil && stopErr == nil {
+			stopErr = err
+		}
+		m.sqliteDB = nil
 	}
 	return stopErr
 }
@@ -186,6 +223,7 @@ func buildServer(cfg config.Config, logger *slog.Logger) (*module.Registry, *api
 		Logger:                  logger,
 		InstanceID:              cfg.InstanceID,
 		PoolProvider:            rt.Pool,
+		SQLiteDBProvider:        rt.SQLiteDB,
 		PolicyFile:              cfg.PolicyFile,
 		DockerCmd:               cfg.DockerCmd,
 		SandboxRuntime:          cfg.SandboxRuntime,
