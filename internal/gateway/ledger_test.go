@@ -604,4 +604,31 @@ side_effects:
 	if err != nil || execRes.IsError || execRes.Content != "merged pr" || writeToolHits.Load() != 1 {
 		t.Fatalf("expected approved retry to execute once: res=%+v hits=%d err=%v", execRes, writeToolHits.Load(), err)
 	}
+
+	// 4. Verify POST /api/v1/ledger/batch handles approve_and_execute + partial failure cleanly.
+	_, _ = gw.CallTool(ctx, "ext.unknown_tool", gateway.CallContext{SessionID: "s-batch", IdempotencyKey: "batch-1"}, json.RawMessage(`{"n":1}`))
+	_, _ = gw.CallTool(ctx, "ext.unknown_tool", gateway.CallContext{SessionID: "s-batch", IdempotencyKey: "batch-2"}, json.RawMessage(`{"n":2}`))
+
+	batchResp, err := http.Post(
+		apiSrv.URL+"/api/v1/ledger/batch",
+		"application/json",
+		strings.NewReader(`{"ids":["batch-1","batch-2","does-not-exist"],"action":"approve_and_execute","reviewer":"morning-dev","note":"batch commit"}`),
+	)
+	if err != nil || batchResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/ledger/batch: resp=%v err=%v", batchResp, err)
+	}
+	var batchBody struct {
+		Succeeded int `json:"succeeded"`
+		Failed    int `json:"failed"`
+		Results   []struct {
+			ID    string `json:"id"`
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		} `json:"results"`
+	}
+	_ = json.NewDecoder(batchResp.Body).Decode(&batchBody)
+	batchResp.Body.Close()
+	if batchBody.Succeeded != 2 || batchBody.Failed != 1 || unannotatedHits.Load() != 2 {
+		t.Fatalf("unexpected batch result: %+v (hits=%d)", batchBody, unannotatedHits.Load())
+	}
 }
