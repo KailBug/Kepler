@@ -71,6 +71,62 @@ type SessionDetail struct {
 	Events  []map[string]any `json:"events"`
 }
 
+type SideEffectResult struct {
+	Content string `json:"content"`
+	IsError bool   `json:"isError,omitempty"`
+}
+
+type SideEffectEntry struct {
+	ID               string            `json:"id"`
+	IdempotencyKey   string            `json:"idempotencyKey"`
+	TenantID         string            `json:"tenantId,omitempty"`
+	AgentID          string            `json:"agentId,omitempty"`
+	SessionID        string            `json:"sessionId,omitempty"`
+	TurnID           string            `json:"turnId,omitempty"`
+	ToolCallID       string            `json:"toolCallId,omitempty"`
+	ToolName         string            `json:"toolName"`
+	Arguments        json.RawMessage   `json:"arguments"`
+	Classification   string            `json:"classification,omitempty"`
+	RiskLevel        string            `json:"riskLevel,omitempty"`
+	Target           string            `json:"target,omitempty"`
+	HTTPMethod       string            `json:"httpMethod,omitempty"`
+	Status           string            `json:"status"`
+	Reason           string            `json:"reason,omitempty"`
+	Reviewer         string            `json:"reviewer,omitempty"`
+	ReviewNote       string            `json:"reviewNote,omitempty"`
+	CompensationNote string            `json:"compensationNote,omitempty"`
+	Result           *SideEffectResult `json:"result,omitempty"`
+	LeaseEpoch       int64             `json:"leaseEpoch,omitempty"`
+	CreatedAtMs      int64             `json:"createdAtMs"`
+	UpdatedAtMs      int64             `json:"updatedAtMs"`
+	StagedAtMs       int64             `json:"stagedAtMs,omitempty"`
+	ApprovedAtMs     int64             `json:"approvedAtMs,omitempty"`
+	CommittedAtMs    int64             `json:"committedAtMs,omitempty"`
+	DroppedAtMs      int64             `json:"droppedAtMs,omitempty"`
+	CompensatedAtMs  int64             `json:"compensatedAtMs,omitempty"`
+}
+
+type LedgerListFilter struct {
+	Status    string
+	SessionID string
+	ToolName  string
+	Limit     int
+}
+
+type LedgerBatchItemResult struct {
+	ID     string            `json:"id"`
+	OK     bool              `json:"ok"`
+	Entry  *SideEffectEntry  `json:"entry,omitempty"`
+	Result *SideEffectResult `json:"result,omitempty"`
+	Error  string            `json:"error,omitempty"`
+}
+
+type LedgerBatchResponse struct {
+	Results   []LedgerBatchItemResult `json:"results"`
+	Succeeded int                     `json:"succeeded"`
+	Failed    int                     `json:"failed"`
+}
+
 func (c *Client) Status(ctx context.Context) (StatusResponse, error) {
 	var out StatusResponse
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/status", nil, &out)
@@ -142,6 +198,94 @@ func (c *Client) ResolveApproval(ctx context.Context, sessionID, toolCallID stri
 		"approved": approved,
 		"reason":   reason,
 	}, nil)
+}
+
+func (c *Client) ListLedger(ctx context.Context, filter LedgerListFilter) ([]SideEffectEntry, error) {
+	q := url.Values{}
+	if s := strings.TrimSpace(filter.Status); s != "" && !strings.EqualFold(s, "all") {
+		q.Set("status", s)
+	}
+	if s := strings.TrimSpace(filter.SessionID); s != "" {
+		q.Set("sessionId", s)
+	}
+	if t := strings.TrimSpace(filter.ToolName); t != "" {
+		q.Set("toolName", t)
+	}
+	if filter.Limit > 0 {
+		q.Set("limit", strconv.Itoa(filter.Limit))
+	}
+	path := "/api/v1/ledger"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out struct {
+		Entries []SideEffectEntry `json:"entries"`
+	}
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out.Entries, err
+}
+
+func (c *Client) GetLedger(ctx context.Context, idOrKey string) (SideEffectEntry, error) {
+	var out struct {
+		Entry SideEffectEntry `json:"entry"`
+	}
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/ledger/"+url.PathEscape(idOrKey), nil, &out)
+	return out.Entry, err
+}
+
+func (c *Client) ApproveLedger(ctx context.Context, idOrKey, reviewer, note string, execute bool) (SideEffectEntry, *SideEffectResult, error) {
+	var out struct {
+		Entry  SideEffectEntry   `json:"entry"`
+		Result *SideEffectResult `json:"result,omitempty"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ledger/"+url.PathEscape(idOrKey)+"/approve", map[string]any{
+		"reviewer": reviewer,
+		"note":     note,
+		"execute":  execute,
+	}, &out)
+	return out.Entry, out.Result, err
+}
+
+func (c *Client) ExecuteLedger(ctx context.Context, idOrKey string) (SideEffectEntry, *SideEffectResult, error) {
+	var out struct {
+		Entry  SideEffectEntry   `json:"entry"`
+		Result *SideEffectResult `json:"result,omitempty"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ledger/"+url.PathEscape(idOrKey)+"/execute", map[string]any{}, &out)
+	return out.Entry, out.Result, err
+}
+
+func (c *Client) DropLedger(ctx context.Context, idOrKey, reviewer, note string) (SideEffectEntry, error) {
+	var out struct {
+		Entry SideEffectEntry `json:"entry"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ledger/"+url.PathEscape(idOrKey)+"/drop", map[string]any{
+		"reviewer": reviewer,
+		"note":     note,
+	}, &out)
+	return out.Entry, err
+}
+
+func (c *Client) CompensateLedger(ctx context.Context, idOrKey, reviewer, note string) (SideEffectEntry, error) {
+	var out struct {
+		Entry SideEffectEntry `json:"entry"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ledger/"+url.PathEscape(idOrKey)+"/compensate", map[string]any{
+		"reviewer": reviewer,
+		"note":     note,
+	}, &out)
+	return out.Entry, err
+}
+
+func (c *Client) BatchLedger(ctx context.Context, ids []string, action, reviewer, note string) (LedgerBatchResponse, error) {
+	var out LedgerBatchResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ledger/batch", map[string]any{
+		"ids":      ids,
+		"action":   action,
+		"reviewer": reviewer,
+		"note":     note,
+	}, &out)
+	return out, err
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, body any, dst any) error {
