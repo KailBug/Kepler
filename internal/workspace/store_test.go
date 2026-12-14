@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KailBug/Kepler/internal/sqlitedb"
 	"github.com/KailBug/Kepler/internal/workspace"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -274,6 +275,36 @@ func TestMemoryWorkspaceStoreContract(t *testing.T) {
 			defer mu.RUnlock()
 			return now
 		})
+		return s, func(d time.Duration) {
+			mu.Lock()
+			now = now.Add(d)
+			mu.Unlock()
+		}
+	})
+}
+
+func TestSQLiteWorkspaceStoreContract(t *testing.T) {
+	runStoreContractSuite(t, func(t *testing.T) (workspace.Store, func(time.Duration)) {
+		ctx := context.Background()
+		dbPath := filepath.Join(t.TempDir(), "workspaces.db")
+		db, err := sqlitedb.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("sqlitedb.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+
+		now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+		var mu sync.RWMutex
+		s := workspace.NewSQLiteStore(db).WithClock(func() time.Time {
+			mu.RLock()
+			defer mu.RUnlock()
+			return now
+		})
+		for pass := range 2 {
+			if err := s.Migrate(ctx); err != nil {
+				t.Fatalf("Migrate pass %d: %v", pass, err)
+			}
+		}
 		return s, func(d time.Duration) {
 			mu.Lock()
 			now = now.Add(d)
