@@ -30,4 +30,14 @@ func TestEmbeddedMigrations(t *testing.T) {
 		!strings.Contains(migrations.RBACAuditSQL, "agent_id") {
 		t.Fatalf("RBACAuditSQL missing expected columns: %s", migrations.RBACAuditSQL)
 	}
+
+	sqliteAll := migrations.SQLiteAll()
+	if len(sqliteAll) != 3 {
+		t.Fatalf("expected 3 sqlite migrations, got %d", len(sqliteAll))
+	}
+	for i, m := range sqliteAll {
+		if strings.TrimSpace(m.Version) == "" || strings.TrimSpace(m.SQL) == "" {
+			t.Fatalf("sqlite migration[%d] is empty: %+v", i, m)
+		}
+	}
 }
