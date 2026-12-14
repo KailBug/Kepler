@@ -265,6 +265,17 @@ func TestKeplerdNotifierConfigValidation(t *testing.T) {
 			notifierBackend: config.NotifierLocal,
 		},
 		{
+			name:            "sqlite store with local notifier starts cleanly",
+			storeBackend:    config.StoreSQLite,
+			notifierBackend: config.NotifierLocal,
+		},
+		{
+			name:            "pg notifier with sqlite store is rejected",
+			storeBackend:    config.StoreSQLite,
+			notifierBackend: config.NotifierPG,
+			wantErrContains: "requires KEPLER_STORE=postgres",
+		},
+		{
 			name:            "pg notifier with memory store is rejected",
 			storeBackend:    "memory",
 			notifierBackend: config.NotifierPG,
@@ -287,6 +298,7 @@ func TestKeplerdNotifierConfigValidation(t *testing.T) {
 			cfg := config.Config{
 				HTTPAddr:        "127.0.0.1:0",
 				StoreBackend:    tc.storeBackend,
+				SQLitePath:      ":memory:",
 				NotifierBackend: tc.notifierBackend,
 				SandboxRuntime:  "runc",
 				SandboxImage:    "python:3.12-alpine",
@@ -308,5 +320,133 @@ func TestKeplerdNotifierConfigValidation(t *testing.T) {
 				t.Fatalf("StartAll err = %v, want containing %q", startErr, tc.wantErrContains)
 			}
 		})
+	}
+}
+
+func TestKeplerdSQLitePersistenceAcrossRestart(t *testing.T) {
+	var upstreamHits int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true,"hit":1}`))
+	}))
+	defer upstream.Close()
+
+	targets, _ := json.Marshal([]map[string]any{{
+		"name":           "local_svc",
+		"baseUrl":        upstream.URL,
+		"secret":         "sqlite-local-secret-9999",
+		"allowedMethods": []string{"POST"},
+	}})
+
+	dbPath := filepath.Join(t.TempDir(), "kepler-local.db")
+	wsRoot := filepath.Join(t.TempDir(), "workspaces")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	startInstance := func() (*http.Client, string, func()) {
+		cfg := config.Config{
+			HTTPAddr:       "127.0.0.1:0",
+			StoreBackend:   config.StoreSQLite,
+			SQLitePath:     dbPath,
+			SandboxRuntime: "runc",
+			SandboxImage:   "python:3.12-alpine",
+			WorkspaceDir:   wsRoot,
+			DockerCmd:      "docker",
+			ProxyTargets:   string(targets),
+		}
+		reg, srv, err := buildServer(cfg, logger)
+		if err != nil {
+			t.Fatalf("buildServer: %v", err)
+		}
+		if err := reg.StartAll(context.Background()); err != nil {
+			t.Fatalf("StartAll: %v", err)
+		}
+		return http.DefaultClient, "http://" + srv.Addr(), func() {
+			if err := reg.StopAll(context.Background()); err != nil {
+				t.Fatalf("StopAll: %v", err)
+			}
+		}
+	}
+
+	// Boot #1: create session, submit message, invoke idempotent MCP http_proxy call, then shut down.
+	client, baseURL1, stop1 := startInstance()
+	createResp, err := client.Post(baseURL1+"/api/sessions", "application/json", strings.NewReader(`{"agentId":"claude-code"}`))
+	if err != nil || createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions: resp=%v err=%v", createResp, err)
+	}
+	var created struct {
+		Session struct {
+			ID string `json:"id"`
+		} `json:"session"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&created)
+	createResp.Body.Close()
+
+	msgResp, err := client.Post(baseURL1+"/api/sessions/"+created.Session.ID+"/messages", "application/json", strings.NewReader(`{"text":"hello sqlite"}`))
+	if err != nil || msgResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST messages: resp=%v err=%v", msgResp, err)
+	}
+	msgResp.Body.Close()
+
+	callPayload := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "http_proxy",
+			"arguments": map[string]any{"target": "local_svc", "method": "POST", "path": "/charge"},
+		},
+	}
+	rawCall, _ := json.Marshal(callPayload)
+	req1, _ := http.NewRequest(http.MethodPost, baseURL1+"/mcp", bytes.NewReader(rawCall))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("Idempotency-Key", "local-sqlite-idem-1")
+	req1.Header.Set("X-Kepler-Session-Id", created.Session.ID)
+	resp1, err := client.Do(req1)
+	if err != nil || resp1.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp (boot 1): resp=%v err=%v", resp1, err)
+	}
+	resp1.Body.Close()
+	if upstreamHits != 1 {
+		t.Fatalf("expected 1 upstream hit after boot 1, got %d", upstreamHits)
+	}
+	stop1()
+
+	// Boot #2 against the same SQLite file: session, audit logs, and idempotency cache MUST all survive!
+	_, baseURL2, stop2 := startInstance()
+	defer stop2()
+
+	sessResp, err := client.Get(baseURL2 + "/api/sessions/" + created.Session.ID)
+	if err != nil || sessResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/sessions/{id} after restart: resp=%v err=%v", sessResp, err)
+	}
+	rawSess, _ := io.ReadAll(sessResp.Body)
+	sessResp.Body.Close()
+	if !strings.Contains(string(rawSess), "hello sqlite") {
+		t.Fatalf("expected persisted session message after restart, got %s", rawSess)
+	}
+
+	// Replaying the same Idempotency-Key after restart must hit SQLite cache (upstreamHits stays 1!).
+	req2, _ := http.NewRequest(http.MethodPost, baseURL2+"/mcp", bytes.NewReader(rawCall))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Idempotency-Key", "local-sqlite-idem-1")
+	req2.Header.Set("X-Kepler-Session-Id", created.Session.ID)
+	resp2, err := client.Do(req2)
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp (boot 2 replay): resp=%v err=%v", resp2, err)
+	}
+	resp2.Body.Close()
+	if upstreamHits != 1 {
+		t.Fatalf("expected idempotent replay across SQLite restart without hitting upstream again, got %d hits", upstreamHits)
+	}
+
+	auditResp, err := client.Get(baseURL2 + "/api/v1/audit?sessionId=" + created.Session.ID)
+	if err != nil || auditResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/audit after restart: resp=%v err=%v", auditResp, err)
+	}
+	rawAudit, _ := io.ReadAll(auditResp.Body)
+	auditResp.Body.Close()
+	if !strings.Contains(string(rawAudit), `"idempotencyKey":"local-sqlite-idem-1"`) {
+		t.Fatalf("expected persisted audit record after restart, got %s", rawAudit)
 	}
 }
