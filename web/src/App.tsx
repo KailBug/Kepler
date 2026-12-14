@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { api } from './api.ts'
-import type { AuditEntry, GatewayToolInfo, SessionEvent, SessionInfo, SessionStatus, SystemStatus, ToolCall, WorkerInfo } from './types.ts'
+import { ReviewView } from './ReviewView.tsx'
+import type { AuditEntry, GatewayToolInfo, SessionEvent, SessionInfo, SessionStatus, SideEffectEntry, SystemStatus, ToolCall, WorkerInfo } from './types.ts'
 import { useSessionStream } from './useSessionStream.ts'
 
-type Tab = 'sessions' | 'workers' | 'gateway'
+type Tab = 'review' | 'sessions' | 'workers' | 'gateway'
 
 const STATUS_LABEL: Record<SessionStatus, string> = {
     idle: 'Idle',
@@ -37,23 +38,26 @@ export function App() {
     const [sessions, setSessions] = useState<SessionInfo[]>([])
     const [tools, setTools] = useState<GatewayToolInfo[]>([])
     const [audit, setAudit] = useState<AuditEntry[]>([])
+    const [ledger, setLedger] = useState<SideEffectEntry[]>([])
     const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
     const [error, setError] = useState<string | null>(null)
 
     const refreshAll = useCallback(async () => {
         try {
-            const [st, wk, ss, tl, au] = await Promise.all([
+            const [st, wk, ss, tl, au, lg] = await Promise.all([
                 api.status(),
                 api.listWorkers(),
                 api.listSessions(),
                 api.listTools(),
                 api.listAudit({ limit: 50 }),
+                api.listLedger({ status: 'all', limit: 200 }).catch(() => ({ entries: [] as SideEffectEntry[] })),
             ])
             setSystem(st)
             setWorkers(wk.workers ?? [])
             setSessions(ss.sessions ?? [])
             setTools(tl.tools ?? [])
             setAudit(au.entries ?? [])
+            setLedger(lg.entries ?? [])
             setError(null)
         } catch (err) {
             setError(err instanceof Error ? err.message : String(err))
@@ -67,6 +71,7 @@ export function App() {
     }, [refreshAll])
 
     const onlineWorkers = workers.filter(w => w.status === 'online').length
+    const stagedCount = ledger.filter(e => e.status === 'staged').length
     const jaegerBase = (system?.jaegerUiUrl ?? 'http://127.0.0.1:16686').replace(/\/+$/, '')
 
     return (
@@ -80,6 +85,9 @@ export function App() {
                 </div>
 
                 <nav className="tabs">
+                    <button className={tab === 'review' ? 'active' : ''} onClick={() => setTab('review')}>
+                        Review {stagedCount > 0 ? <span className="tab-badge">{stagedCount}</span> : `(${ledger.length})`}
+                    </button>
                     <button className={tab === 'sessions' ? 'active' : ''} onClick={() => setTab('sessions')}>
                         Sessions ({sessions.length})
                     </button>
@@ -102,6 +110,16 @@ export function App() {
             {error && <div className="banner-error">{error}</div>}
 
             <div className="body">
+                {tab === 'review' && (
+                    <ReviewView
+                        entries={ledger}
+                        onRefresh={refreshAll}
+                        onJumpSession={(sid) => {
+                            setSelectedSessionId(sid)
+                            setTab('sessions')
+                        }}
+                    />
+                )}
                 {tab === 'sessions' && (
                     <SessionsView
                         sessions={sessions}
