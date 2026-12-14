@@ -1,6 +1,8 @@
 package config
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -43,5 +45,34 @@ func TestLoadFromEnvSandboxPoolAndInstance(t *testing.T) {
 	}
 	if cfg.SandboxPoolMaxIdleAge != 5*time.Minute || cfg.SandboxPoolReapInterval != 15*time.Second {
 		t.Fatalf("unexpected pool durations: maxIdle=%v reap=%v", cfg.SandboxPoolMaxIdleAge, cfg.SandboxPoolReapInterval)
+	}
+}
+
+func TestLoadFromEnvLocalFirstSQLiteDefaultAndAutoPostgres(t *testing.T) {
+	t.Setenv("KEPLER_STORE", "")
+	t.Setenv("KEPLER_DATABASE_URL", "")
+	t.Setenv("KEPLER_SQLITE_PATH", "")
+
+	cfg := LoadFromEnv()
+	if cfg.StoreBackend != StoreSQLite {
+		t.Fatalf("default StoreBackend = %q, want %q", cfg.StoreBackend, StoreSQLite)
+	}
+	if !strings.HasSuffix(filepath.ToSlash(cfg.SQLitePath), "/.kepler/kepler.db") && !strings.HasSuffix(filepath.ToSlash(cfg.SQLitePath), "/kepler/kepler.db") {
+		t.Fatalf("unexpected default SQLitePath = %q", cfg.SQLitePath)
+	}
+
+	// Setting KEPLER_DATABASE_URL without KEPLER_STORE preserves backwards-compatible postgres selection.
+	t.Setenv("KEPLER_DATABASE_URL", "postgres://u:p@127.0.0.1:5432/kepler?sslmode=disable")
+	cfgPG := LoadFromEnv()
+	if cfgPG.StoreBackend != StorePostgres {
+		t.Fatalf("StoreBackend with KEPLER_DATABASE_URL = %q, want %q", cfgPG.StoreBackend, StorePostgres)
+	}
+
+	// Explicit KEPLER_STORE and KEPLER_SQLITE_PATH override defaults.
+	t.Setenv("KEPLER_STORE", "  SQLITE ")
+	t.Setenv("KEPLER_SQLITE_PATH", "/tmp/custom-kepler.db")
+	cfgCustom := LoadFromEnv()
+	if cfgCustom.StoreBackend != StoreSQLite || cfgCustom.SQLitePath != "/tmp/custom-kepler.db" {
+		t.Fatalf("unexpected explicit sqlite config: store=%q path=%q", cfgCustom.StoreBackend, cfgCustom.SQLitePath)
 	}
 }
