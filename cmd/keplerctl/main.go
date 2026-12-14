@@ -36,9 +36,13 @@ func defaultBaseURL() string {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	return runWithIO(ctx, args, os.Stdin, stdout, stderr)
+}
+
+func runWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		printRootUsage(stderr)
-		return errors.New("subcommand required (status | sessions | chaos)")
+		return errors.New("subcommand required (status | review | sessions | chaos)")
 	}
 
 	switch args[0] {
@@ -47,6 +51,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return nil
 	case "status":
 		return runStatus(ctx, args[1:], stdout, stderr)
+	case "review":
+		return runReview(ctx, args[1:], stdin, stdout, stderr)
 	case "sessions":
 		return runSessions(ctx, args[1:], stdout, stderr)
 	case "chaos":
@@ -61,7 +67,8 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: keplerctl <command> [flags]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Commands:")
-	fmt.Fprintln(w, "  status     Inspect keplerd status, online workers, tools, and sandbox warm pool")
+	fmt.Fprintln(w, "  status     Inspect keplerd status, online workers, tools, staged ledger, and warm pool")
+	fmt.Fprintln(w, "  review     Review & batch-commit staged external side effects (\"Morning Commit\" CLI/TUI)")
 	fmt.Fprintln(w, "  sessions   Manage sessions (list | create | get | send | cancel | approve)")
 	fmt.Fprintln(w, "  chaos      Run concurrent chaos load & fault-injection suites (chaos run)")
 }
@@ -83,12 +90,14 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	workers, _ := client.ListWorkers(ctx)
 	tools, _ := client.ListTools(ctx)
+	staged, _ := client.ListLedger(ctx, LedgerListFilter{Status: "staged", Limit: 500})
 
 	if *asJSON {
 		return writePrettyJSON(stdout, map[string]any{
-			"status":  st,
-			"workers": workers,
-			"tools":   tools,
+			"status":        st,
+			"workers":       workers,
+			"tools":         tools,
+			"stagedPending": len(staged),
 		})
 	}
 
@@ -103,6 +112,7 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	fmt.Fprintf(stdout, "Modules:  %s\n", strings.Join(st.Modules, ", "))
 	fmt.Fprintf(stdout, "Workers:  %d online / %d total\n", online, len(workers))
 	fmt.Fprintf(stdout, "Tools:    %d registered\n", len(tools))
+	fmt.Fprintf(stdout, "Staged:   %d pending review\n", len(staged))
 	if st.SandboxPool != nil {
 		fmt.Fprintf(stdout, "WarmPool: idle=%v inUse=%v warming=%v hitRate=%v\n",
 			st.SandboxPool["idle"], st.SandboxPool["inUse"], st.SandboxPool["warming"], st.SandboxPool["hitRate"])
