@@ -12,9 +12,9 @@ This file provides project context, command references, and core architectural g
 
 - **Harness-Agnostic Target Ecosystem**: Kepler sits **beneath and beside** mainstream AI coding agents (**Claude Code, Codex, DeepSeek Harness (DSH), MiniMax Code, and OpenClaw**) without requiring them to rewrite their agent loops. The primary integration surface is standard **MCP Streamable HTTP (`/mcp`)** and **Credential Proxy (`credproxy`)**.
 - **External Side-Effect Boundary**: Kepler governs actions that mutate state outside the local workspace/sandbox and cannot be undone by `git reset` or `LayerFS rewind` (`git push`, PR creation/merge, remote DB writes, cloud/K8s mutations, Slack/email notifications, paid API calls, IAM/secret changes). Read-only external queries pass through without staging friction.
-- **Role of `../Kepler-Harness` (Reference Worker & Chaos Fixture Only)**: The companion TypeScript repository is strictly a **reference worker & chaos-testing fixture** used to validate Connect-RPC task leasing and drive 50–60 session `SIGKILL` chaos suites. It is **not** a competing coding agent or required runtime (planned to move into `examples/reference-worker` in `v0.3.0`; do not break existing paths before that milestone and do not expand it into a competing coding agent).
+- **Role of `examples/reference-worker` (Reference Worker & Chaos Fixture Only)**: Migrated from the former companion TypeScript repository `Kepler-Harness` in `v0.3.0`, `examples/reference-worker` is strictly a **reference worker & chaos-testing fixture** used to validate Connect-RPC task leasing and drive 50–60 session `SIGKILL` chaos suites. It is **not** a competing coding agent or required runtime (do not expand it into a competing coding agent).
 - **Role of `internal/sandbox` Warm Pool**: The built-in gVisor (`runsc`) / `runc` Warm Pool is an **Untrusted MCP / Tool Execution Sandbox Pool** (specifically isolating untrusted third-party/community `stdio` MCP servers and `python_exec`), not a general-purpose cloud code sandbox.
-- **Protocol Single Source of Truth (SSOT)**: All `.proto` contracts live in `proto/kepler/v1/`. Go stubs are generated into `gen/go/kepler/v1/`, and TypeScript ESM client stubs for the reference worker are generated into `../Kepler-Harness/packages/protocol/src/gen` via `buf.gen.ts.yaml`.
+- **Protocol Single Source of Truth (SSOT)**: All `.proto` contracts live in `proto/kepler/v1/`. Go stubs are generated into `gen/go/kepler/v1/`, and TypeScript ESM client stubs for the reference worker are generated into `examples/reference-worker/packages/protocol/src/gen` via `buf.gen.ts.yaml`.
 
 ### Implemented (`v0.1.0` + `v0.2.0`) vs. Planned (`v0.3.0+`)
 
@@ -31,7 +31,7 @@ Keep this boundary strict in code, docs, and tests:
     - [x] **Step 1 (Implemented)**: Pure-Go embedded SQLite local-first store (`internal/sqlitedb`, `internal/runtime/sqlite`, `internal/gateway/sqlite.go`, `internal/workspace/sqlite_store.go`, `migrations/sqlite_*.sql`) passing `storetest` and workspace contract suites; default single-binary startup (`KEPLER_STORE=sqlite`, `KEPLER_SQLITE_PATH=~/.kepler/kepler.db`) with auto-`postgres` when `KEPLER_DATABASE_URL` is set.
     - [x] **Step 2 (Implemented)**: Full **Side-Effect Ledger** (`staged -> approved -> executing -> committed / dropped / compensated`) on `tool_idempotency` across `memory` / `sqlite` / `postgres` (`migrations/007_side_effect_ledger.sql`, `migrations/sqlite_004_side_effect_ledger.sql`), MCP annotation (`readOnlyHint`/`destructiveHint`/`openWorldHint`) + HTTP method/domain read-only passthrough vs. conservative write staging classifier (`internal/gateway/classifier.go`, `controlplane.SideEffectPolicy`, `EffectStage`), and `/api/v1/ledger/*` REST API (`internal/gateway/ledger_http.go`).
     - [x] **Step 3 (Implemented)**: `keplerctl review` CLI & interactive TUI (`cmd/keplerctl/review.go`: `list | show | approve | execute | drop | compensate | -i`), batch ledger endpoint (`POST /api/v1/ledger/batch`), and Kepler Console UI `Review` ("Morning Commit") tab (`web/src/ReviewView.tsx`).
-    - [ ] **Step 4 (Planned)**: Moving `Kepler-Harness` to `examples/reference-worker`.
+    - [x] **Step 4 (Implemented)**: Migrated `Kepler-Harness` into `examples/reference-worker` (`buf.gen.ts.yaml`, `internal/chaos` auto-discovery, E2E scripts, and docs updated).
   - **Stage 3 (`v0.4.0`)**: `kepler connect <claude-code | codex | dsh | minimax-code | openclaw>` onboarding CLI; transparent OS-level `HTTPS_PROXY` credential/egress interception; `dsh-kepler` plugin; optional external `SandboxProvider` adapters (e.g., OpenSandbox).
   - **Stage 4 (`v0.5.0+`)**: 24/7 Autonomous Dev Stack Combo Demo (`LoopX + LayerFS + Claude Code / DSH + Kepler`), multi-channel async HITL notifications (Slack / Lark / Webhook), replayable incident audit exports.
 
@@ -119,6 +119,8 @@ migrations/                 # Embedded idempotent PostgreSQL migrations (001..00
 deploy/                     # Compose profiles, mockllm scenarios, Dockerfile.mockllm, policy.example.yaml
 test/security/              # 36-vector automated red-team security regression suite (Gateway + runc + runsc)
 web/                        # Kepler Control Plane Console frontend (React + Vite + TypeScript)
+examples/
+  reference-worker/         # Reference Connect-RPC worker & chaos-testing fixture (former Kepler-Harness)
 docs/                       # ARCHITECTURE.md, ROADMAP.md, reports/{warm-pool,security,chaos}.md
 internal/
   api/                      # HTTP/Connect-RPC transport, /api/sessions/* REST+SSE, static Console SPA

@@ -1,0 +1,28 @@
+{
+  "name": "@kepler/reference-worker",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Reference Connect-RPC worker and SIGKILL chaos-testing fixture for Kepler (not a competing coding agent)",
+  "type": "module",
+  "scripts": {
+    "test": "node ./test-cordis.mjs",
+    "test:deepseek": "node --env-file=.env --test --test-name-pattern=Live.API ./test-cordis.mjs",
+    "start:worker": "npm run start -w @kepler/worker-app"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KailBug/Kepler.git",
+    "directory": "examples/reference-worker"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@deepseek-ai/cordis": "4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ]
+}

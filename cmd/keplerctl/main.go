@@ -287,7 +287,7 @@ func runChaos(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	fs.DurationVar(&cfg.IdempotencyTTL, "idempotency-ttl", chaos.DefaultIdempotencyTTL, "gateway in_progress idempotency lock TTL")
 	fs.DurationVar(&cfg.SideEffectDelay, "side-effect-delay", chaos.DefaultSideEffectDelay, "artificial delay in side-effect upstream")
 	fs.StringVar(&cfg.KeplerdBin, "keplerd-bin", "", "path to keplerd binary (auto-detected if empty)")
-	fs.StringVar(&cfg.HarnessDir, "harness-dir", "", "path to Kepler-Harness repo (auto-detected if empty)")
+	fs.StringVar(&cfg.HarnessDir, "harness-dir", "", "path to reference worker fixture (auto-detects examples/reference-worker if empty)")
 
 	fs.DurationVar(&cfg.KillWorkerInterval, "kill-worker-interval", 0, "interval between random worker SIGKILL checks (e.g. 1.5s)")
 	fs.Float64Var(&cfg.KillWorkerProb, "kill-worker-prob", 0, "probability [0,1] of killing a worker on each tick")

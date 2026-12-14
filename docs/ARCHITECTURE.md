@@ -27,7 +27,7 @@ Kepler 专注守住**不可逆外部副作用边界**，解决三类高频生产
 
 1. **`Kepler-Harness` 定位为参考 Worker 与混沌测试夹具（非必选运行时）**：
    - Kepler 的主接入面是标准 **MCP Streamable HTTP (`/mcp`)** 与 **凭证代理 (`credproxy`)**，任何外部 Coding Agent 均可直接接入，无需引入 `Kepler-Harness`。
-   - 配套 TypeScript 仓库 `../Kepler-Harness` 仅承担 **reference worker & chaos-testing fixture** 角色（用于端到端验证 Connect-RPC 任务租约/事件重放契约，并驱动 50–60 并发 `SIGKILL` 混沌压测），计划在 `v0.3.0` 迁至 `examples/reference-worker`，不与主流 Coding Agent 竞争。
+   - 配套 TypeScript 工作区 `examples/reference-worker`（原 `../Kepler-Harness`，已于 `v0.3.0` 迁入本仓）仅承担 **reference worker & chaos-testing fixture** 角色（用于端到端验证 Connect-RPC 任务租约/事件重放契约，并驱动 50–60 并发 `SIGKILL` 混沌压测），不与主流 Coding Agent 竞争。
 2. **gVisor Warm Pool 收敛为不可信 MCP / 工具执行沙箱池（非通用云代码沙箱）**：
    - 内置的多 `Spec` gVisor (`runsc`) / `runc` 预热池聚焦于隔离**不可信的第三方/社区 `stdio` MCP Server** 与高风险工具调用（`python_exec`），不与通用云端代码执行沙箱厂商正面竞争。
 
@@ -53,7 +53,7 @@ flowchart TB
     subgraph Clients["接入层：主流 Coding Agents 与控制面"]
         CA["外部 Coding Agents (主接入面)\nClaude Code · Codex · DSH\nMiniMax Code · OpenClaw"]
         UI["Kepler Console (web/dist) & keplerctl\nSessions · Workers · Gateway & Audit"]
-        HW["Kepler-Harness (TS)\nReference Worker & Chaos Fixture\n(非必选；v0.3.0 计划迁入 examples/reference-worker)"]
+        HW["examples/reference-worker (TS)\nReference Worker & Chaos Fixture\n(非必选，仅作契约参考与混沌夹具)"]
     end
 
     subgraph Kepler["keplerd 行动平面 (Golang Modular Monolith / 1..N 实例)"]
@@ -127,7 +127,7 @@ flowchart TB
 1. **Local-First 嵌入式 SQLite 后端（`v0.3.0` Planned）**：在现有 `memory` 与 `postgres` 之外新增嵌入式 SQLite 驱动（复用 `storetest` 共享契约套），使个人开发者单二进制 5 秒零依赖启动，团队/生产场景无缝保留 PostgreSQL 16 多实例集群。
 2. **Side-Effect Staging Ledger 与 `kepler review`（`v0.3.0` Planned）**：将 `tool_idempotency` 演进为完整的外部副作用暂存账本（`staged -> approved -> executing -> committed / dropped / compensated`），基于 MCP `readOnlyHint`/`destructiveHint` 与 HTTP 方法/域名规则区分只读直通与外部写操作暂存，配合 `kepler review`（CLI/TUI + Console UI）支撑过夜自主运行的“Morning Commit”批量提交工作流。
 3. **主流 Harness 零摩擦接入与透明 `HTTPS_PROXY`（`v0.4.0` Planned）**：提供 `kepler connect <claude-code | codex | dsh | minimax-code | openclaw>` CLI、一等 `dsh-kepler` 插件，并将 `credproxy` 从 MCP 工具扩展为透明 `HTTPS_PROXY` 出网拦截/凭证注入代理以覆盖 `git push`/`gh`/`curl`/`kubectl` 等原生 CLI；同时提供可选的外部 `SandboxProvider` 适配器（如对接 OpenSandbox）。
-4. **`Kepler-Harness` 目录收编（`v0.3.0` Planned）**：将其迁入 `examples/reference-worker`，使“参考实现 + 混沌夹具”的角色在仓库结构中一目了然。
+4. **`Kepler-Harness` 目录收编（`v0.3.0` Step 4 — Implemented）**：已迁入 `examples/reference-worker`，使“参考实现 + 混沌夹具”的角色在仓库结构中一目了然。
 
 ---
 

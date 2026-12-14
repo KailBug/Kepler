@@ -6,7 +6,7 @@
 
 Kepler sits **beneath and beside** mainstream AI coding agents — including **Claude Code, Codex, DeepSeek Harness (DSH), MiniMax Code, and OpenClaw** — without requiring them to rewrite their agent loops. Rather than acting as another agent framework or general-purpose cloud code sandbox, Kepler enforces a stateful transactional boundary over **external side effects**: any action that mutates state outside the local workspace or sandbox and cannot be undone by `git reset` or `LayerFS rewind` (such as `git push`, PR creation/merge, remote database writes, cloud/Kubernetes mutations, Slack/email notifications, paid API calls, or IAM/secret changes). Read-only external queries pass through without staging friction.
 
-The primary integration surface is standard **MCP Streamable HTTP (`/mcp`)** and **Credential Proxy (`credproxy`)** — shipped in `v0.2.0` as the BaseURL-bound `http_proxy` MCP tool with 36/36 SSRF/IMDS blocks, and extending in `v0.3.0+` (Planned) to transparent `HTTPS_PROXY` egress interception and `kepler connect` CLI onboarding. The companion TypeScript repository `../Kepler-Harness` serves strictly as a **reference worker & chaos-testing fixture**, not a competing coding agent or required runtime (planned to move under `examples/reference-worker` in `v0.3.0`).
+The primary integration surface is standard **MCP Streamable HTTP (`/mcp`)** and **Credential Proxy (`credproxy`)** — shipped in `v0.2.0` as the BaseURL-bound `http_proxy` MCP tool with 36/36 SSRF/IMDS blocks, and extending in `v0.4.0` (Planned) to transparent `HTTPS_PROXY` egress interception and `kepler connect` CLI onboarding. The TypeScript workspace at [`examples/reference-worker`](examples/reference-worker/README.md) (formerly `../Kepler-Harness`) serves strictly as a **reference worker & chaos-testing fixture**, not a competing coding agent or required runtime.
 
 ---
 
@@ -93,7 +93,7 @@ The following capabilities are **planned** and **not yet shipped in `v0.2.0`** (
 - **Local-First Single-Binary Mode (`v0.3.0` Step 1 — Implemented)**: Pure-Go embedded SQLite persistence (`modernc.org/sqlite`, zero CGO, WAL mode) covering runtime, gateway idempotency/audit, and workspaces (passing `storetest` + workspace contract suites) for 5-second solo-developer onboarding with zero external database setup (`~/.kepler/kepler.db`), while retaining PostgreSQL 16 for team and multi-instance HA deployments.
 - **Side-Effect Staging Ledger & `keplerctl review` (`v0.3.0` Steps 2–3 — Implemented)**: Upgraded `tool_idempotency` into a full staged transaction ledger (`staged -> approved -> executing -> committed / dropped / compensated`) across `memory`, `sqlite`, and `postgres`, with read-only passthrough vs. conservative external write interception (`readOnlyHint`/`destructiveHint`/`openWorldHint` + HTTP method/domain rules), `/api/v1/ledger/*` single & batch APIs, plus `keplerctl review` (CLI + interactive `-i` TUI) and the Kepler Console **Review** ("Morning Commit") tab for batch-committing or dropping overnight agent actions.
 - **Mainstream Harness Drop-In Ecosystem (`v0.4.0` Planned)**: `kepler connect <claude-code | codex | dsh | minimax-code | openclaw>` onboarding CLI, transparent `HTTPS_PROXY` credential/egress interception, first-class `dsh-kepler` plugin for DeepSeek Harness, and optional external `SandboxProvider` adapters (e.g., OpenSandbox).
-- **Reference Worker Repositioning (`v0.3.0` Planned)**: Move `Kepler-Harness` into `examples/reference-worker` to make its reference/fixture role explicit in the repository layout.
+- **Reference Worker Repositioning (`v0.3.0` Step 4 — Implemented)**: Migrated `Kepler-Harness` into `examples/reference-worker` to make its reference/fixture role explicit in the repository layout.
 
 ---
 
@@ -122,6 +122,8 @@ Kepler/
 │   └── workspace/            # Session workspace state machine (memory / postgres) & path-safe manager
 ├── test/security/            # 36-vector automated red-team security regression suite (Gateway + runc + runsc)
 ├── web/                      # Kepler Control Plane frontend (React + Vite + TypeScript)
+├── examples/
+│   └── reference-worker/     # Reference Connect-RPC worker & chaos-testing fixture (former Kepler-Harness)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System architecture, module boundaries, and confirmed ADRs
 │   ├── ROADMAP.md            # Delivered baseline and v0.3.0 -> v1.0 roadmap
@@ -133,7 +135,7 @@ Kepler/
     └── policy.example.yaml   # Example declarative policy, upstreams, principals, and RBAC rules
 ```
 
-> **Reference Worker / Chaos Fixture**: The companion TypeScript repository lives at `../Kepler-Harness` (`apps/worker` is the reference worker entrypoint; `packages/{worker,session-remote,tools-mcp,llm-openai,llm-deepseek,telemetry-otel}` are peripheral protocol adapters). It is used to validate Connect-RPC worker contracts and drive multi-worker `SIGKILL` chaos suites, and is planned to move into `examples/reference-worker` in `v0.3.0`. External coding agents connect directly to `keplerd`'s `/mcp` endpoint without needing `Kepler-Harness`.
+> **Reference Worker / Chaos Fixture**: The TypeScript reference worker lives at [`examples/reference-worker`](examples/reference-worker/README.md) (`apps/worker` is the reference worker entrypoint; `packages/{worker,session-remote,tools-mcp,llm-openai,llm-deepseek,telemetry-otel}` are peripheral protocol adapters). It is used to validate Connect-RPC worker contracts and drive multi-worker `SIGKILL` chaos suites. External coding agents connect directly to `keplerd`'s `/mcp` endpoint without needing `examples/reference-worker`.
 
 ---
 
@@ -193,7 +195,7 @@ Inspect cluster health, workers, tools, and Warm Pool status:
 
 Point any MCP Streamable HTTP client (such as Claude Code, Codex, DSH, MiniMax Code, or OpenClaw) at `http://127.0.0.1:8080/mcp`, open **Kepler Console** at `http://127.0.0.1:8080`, and inspect distributed traces in **Jaeger UI** at `http://127.0.0.1:16686`.
 
-### 4. (Optional) Start the Reference Worker (`Kepler-Harness`)
+### 4. (Optional) Start the Reference Worker (`examples/reference-worker`)
 
 Required only if you want to test Connect-RPC durable task leasing or run the multi-worker chaos suite:
 
@@ -202,7 +204,7 @@ KEPLER_URL=http://127.0.0.1:8080 \
 KEPLER_WORKER_ID=worker-a \
 KEPLER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
 DEEPSEEK_API_KEY=<your-api-key> \
-npm --prefix ../Kepler-Harness run start:worker
+npm --prefix examples/reference-worker run start:worker
 ```
 
 > **Keyless local testing with `kepler-mockllm`**: run `go run ./cmd/kepler-mockllm` (default `:8090`) and start reference workers with `LLM_PROVIDER=mock KEPLER_MOCKLLM_URL=http://127.0.0.1:8090/v1`.
@@ -264,6 +266,6 @@ go test -v -count=1 -timeout=5m ./test/security
   --pg-disconnect-interval 1.5s --pg-disconnect-prob 0.8 \
   --llm-rate-429 0.08 --llm-rate-malformed 0.03
 
-# 5. Reference worker (Kepler-Harness) unit suite (12 suites)
-npm --prefix ../Kepler-Harness run test
+# 5. Reference worker (examples/reference-worker) unit suite (11 suites)
+npm --prefix examples/reference-worker run test
 ```

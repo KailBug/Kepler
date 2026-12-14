@@ -46,8 +46,8 @@ Kepler 位于主流 Coding Agent（**Claude Code、Codex、DeepSeek Harness (DSH
   - 建立只读放行（Read-Only Passthrough）与外部写操作拦截（External Write Interception）判定引擎（`internal/gateway/classifier.go` + `controlplane.SideEffectPolicy`）：综合利用 MCP 工具注解（`readOnlyHint` / `destructiveHint` / `openWorldHint`）与 HTTP 方法/域名策略，只读查询与断网本地沙箱计算零摩擦放行，不可逆外部写操作默认保守进入 `staged` 暂存态，经审批准入后由 Exactly-Once 引擎提交并脱敏审计。
 - [x] **`kepler review` 批量审批工作流（"Morning Commit"）**
   - 新增批量操作端点 `POST /api/v1/ledger/batch`（`approve / approve_and_execute / execute / drop / compensate`），在 CLI（`keplerctl review`：`list / show / approve / execute / drop / compensate` 及交互式 TUI `-i`，支持 `--all` 批量提交/丢弃）与 Console UI（`web/src/ReviewView.tsx` 独立 `Review` 标签页：风险徽章、状态筛选、脱敏参数检视、多选批量 Approve & Commit / Drop / Compensate）双入口落地 "Morning Commit" 批量审批工作流，全量经由 Exactly-Once 引擎安全提交。
-- [ ] **仓库角色显式化：迁移 `Kepler-Harness` 至 `examples/reference-worker`**
-  - 将参考 Worker 与混沌测试夹具迁入 `examples/reference-worker`，从目录层级彻底消除“竞品 Agent 框架”误解，突出标准 MCP + 凭证代理的主接入定位。
+- [x] **仓库角色显式化：迁移 `Kepler-Harness` 至 `examples/reference-worker`**
+  - 已将参考 Worker 与混沌测试夹具迁入 `examples/reference-worker`（同步更新 `buf.gen.ts.yaml`、`internal/chaos` 自动探测路径与 E2E 脚本、`.gitignore` 与文档），从目录层级彻底消除“竞品 Agent 框架”误解，突出标准 MCP + 凭证代理的主接入定位。
 
 ---
 

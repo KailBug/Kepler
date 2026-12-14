@@ -1,9 +1,9 @@
-# Generate TypeScript/ESM client stubs (target: Kepler-Harness/packages/protocol/src/gen)
+# Generate TypeScript/ESM client stubs (target: examples/reference-worker/packages/protocol/src/gen)
 # Uses target=js+dts so both Node 24 native ESM and Vite can import directly without transpilation (including protobuf enums) while keeping full .d.ts types.
 version: v2
 plugins:
   - remote: buf.build/bufbuild/es
-    out: ../Kepler-Harness/packages/protocol/src/gen
+    out: examples/reference-worker/packages/protocol/src/gen
     opt:
       - target=js+dts
       - import_extension=js

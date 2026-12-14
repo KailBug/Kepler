@@ -10,9 +10,10 @@
 !.env.example
 .idea/
 
-# Frontend
+# Frontend & Reference Worker
 /web/node_modules/
 /web/dist/
+/examples/reference-worker/node_modules/
 
 #else
 temp

@@ -1115,9 +1115,14 @@ func resolveHarnessDir(configured string) (string, error) {
 		if abs, ok := check(configured); ok {
 			return abs, nil
 		}
-		return "", fmt.Errorf("Kepler-Harness worker entrypoint not found under %q", configured)
+		return "", fmt.Errorf("reference worker entrypoint not found under %q", configured)
 	}
 	for _, c := range []string{
+		filepath.Join("examples", "reference-worker"),
+		filepath.Join("..", "examples", "reference-worker"),
+		filepath.Join("..", "..", "examples", "reference-worker"),
+		filepath.Join("..", "..", "..", "examples", "reference-worker"),
+		// Legacy sibling checkout fallback
 		filepath.Join("..", "Kepler-Harness"),
 		filepath.Join("..", "..", "Kepler-Harness"),
 		filepath.Join("..", "..", "..", "Kepler-Harness"),
@@ -1126,5 +1131,5 @@ func resolveHarnessDir(configured string) (string, error) {
 			return abs, nil
 		}
 	}
-	return "", errors.New("Kepler-Harness directory not found (pass --harness-dir pointing to ../Kepler-Harness)")
+	return "", errors.New("reference worker directory not found (pass --harness-dir pointing to examples/reference-worker)")
 }

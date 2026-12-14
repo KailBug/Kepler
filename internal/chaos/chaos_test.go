@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -225,5 +226,15 @@ func TestChaosOrchestratorReal50SessionsSmoke(t *testing.T) {
 	}
 	if res.WorkerKills == 0 {
 		t.Fatalf("expected at least 1 worker kill fault injected during smoke run")
+	}
+}
+
+func TestResolveHarnessDirPrefersReferenceWorker(t *testing.T) {
+	dir, err := resolveHarnessDir("")
+	if err != nil {
+		t.Fatalf("resolveHarnessDir: %v", err)
+	}
+	if !strings.HasSuffix(filepath.ToSlash(dir), "/examples/reference-worker") {
+		t.Fatalf("resolveHarnessDir() = %q, want suffix /examples/reference-worker", dir)
 	}
 }

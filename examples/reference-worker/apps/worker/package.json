@@ -1,0 +1,21 @@
+{
+    "name": "@kepler/worker-app",
+    "version": "0.1.0",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "start": "node --env-file-if-exists=../../.env src/main.ts"
+    },
+    "dependencies": {
+        "@kepler/agent-spine": "0.1.0",
+        "@kepler/llm-deepseek": "0.1.0",
+        "@kepler/llm-openai": "0.1.0",
+        "@kepler/session-remote": "0.1.0",
+        "@kepler/telemetry-otel": "0.1.0",
+        "@kepler/tools-mcp": "0.1.0",
+        "@kepler/worker": "0.1.0"
+    },
+    "peerDependencies": {
+        "@deepseek-ai/cordis": "4.1.0"
+    }
+}
