@@ -15,8 +15,17 @@ import (
 
 const (
 	EffectAllow           = "allow"
+	EffectStage           = "stage"
 	EffectRequireApproval = "require_approval"
 	EffectDeny            = "deny"
+
+	SideEffectModeOff     = "off"
+	SideEffectModeAuto    = "auto"
+	SideEffectModeEnforce = "enforce"
+
+	RiskLow    = "low"
+	RiskMedium = "medium"
+	RiskHigh   = "high"
 
 	UpstreamTransportHTTP  = "http"
 	UpstreamTransportStdio = "stdio"
@@ -45,6 +54,17 @@ type PolicyEngine interface {
 type RBACPolicyEngine interface {
 	PolicyEngine
 	Evaluate(principal Principal, toolName string) ToolDecision
+}
+
+// ExplicitPolicyEngine reports whether a decision came from an explicit RBAC/tool rule
+// rather than falling through to default_effect.
+type ExplicitPolicyEngine interface {
+	EvaluateExplicit(principal Principal, toolName string) (ToolDecision, bool)
+}
+
+// SideEffectPolicyProvider exposes declarative Read-Only Passthrough and External Write Interception rules.
+type SideEffectPolicyProvider interface {
+	ConfiguredSideEffectPolicy() SideEffectPolicy
 }
 
 // PrincipalAuthenticator is an optional interface implemented by PolicyEngines that bind
@@ -127,6 +147,81 @@ func (u UpstreamConfig) Clone() UpstreamConfig {
 	return cp
 }
 
+// HTTPMethodDomainRule governs HTTP-based external calls (such as http_proxy) by HTTP method and host domain.
+type HTTPMethodDomainRule struct {
+	Methods   []string `yaml:"methods,omitempty" json:"methods,omitempty"`
+	Domains   []string `yaml:"domains,omitempty" json:"domains,omitempty"`
+	Effect    string   `yaml:"effect" json:"effect"`
+	RiskLevel string   `yaml:"risk_level,omitempty" json:"riskLevel,omitempty"`
+	Reason    string   `yaml:"reason,omitempty" json:"reason,omitempty"`
+}
+
+// SideEffectPolicy configures Read-Only Passthrough vs External Write Interception for the Side-Effect Ledger.
+type SideEffectPolicy struct {
+	Mode                string                 `yaml:"mode,omitempty" json:"mode,omitempty"`
+	DefaultWriteEffect  string                 `yaml:"default_write_effect,omitempty" json:"defaultWriteEffect,omitempty"`
+	ReadOnlyPassthrough *bool                  `yaml:"read_only_passthrough,omitempty" json:"readOnlyPassthrough,omitempty"`
+	HTTPRules           []HTTPMethodDomainRule `yaml:"http_rules,omitempty" json:"httpRules,omitempty"`
+}
+
+// Clone returns a deep copy of SideEffectPolicy.
+func (s SideEffectPolicy) Clone() SideEffectPolicy {
+	cp := s
+	if s.ReadOnlyPassthrough != nil {
+		v := *s.ReadOnlyPassthrough
+		cp.ReadOnlyPassthrough = &v
+	}
+	if s.HTTPRules != nil {
+		cp.HTTPRules = make([]HTTPMethodDomainRule, len(s.HTTPRules))
+		for i, r := range s.HTTPRules {
+			r.Methods = slices.Clone(r.Methods)
+			r.Domains = slices.Clone(r.Domains)
+			cp.HTTPRules[i] = r
+		}
+	}
+	return cp
+}
+
+// EffectiveReadOnlyPassthrough returns true unless explicitly disabled.
+func (s SideEffectPolicy) EffectiveReadOnlyPassthrough() bool {
+	if s.ReadOnlyPassthrough == nil {
+		return true
+	}
+	return *s.ReadOnlyPassthrough
+}
+
+// EffectiveMode returns the normalized mode ("off", "auto", or "enforce").
+func (s SideEffectPolicy) EffectiveMode() string {
+	switch strings.ToLower(strings.TrimSpace(s.Mode)) {
+	case SideEffectModeAuto:
+		return SideEffectModeAuto
+	case SideEffectModeEnforce:
+		return SideEffectModeEnforce
+	default:
+		return SideEffectModeOff
+	}
+}
+
+// EffectiveDefaultWriteEffect returns the effect applied to unmatched external writes (default "stage").
+func (s SideEffectPolicy) EffectiveDefaultWriteEffect() string {
+	if e := strings.ToLower(strings.TrimSpace(s.DefaultWriteEffect)); e != "" {
+		return e
+	}
+	return EffectStage
+}
+
+// EvaluateHTTP matches (method, domain) against configured HTTPRules in declaration order.
+func (s SideEffectPolicy) EvaluateHTTP(method, domain string) (ToolDecision, string, bool) {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	for _, rule := range s.HTTPRules {
+		if matchHTTPMethods(rule.Methods, m) && matchDomains(rule.Domains, d) {
+			return ToolDecision{Effect: rule.Effect, Reason: rule.Reason}, rule.RiskLevel, true
+		}
+	}
+	return ToolDecision{}, "", false
+}
+
 // StaticPolicy represents a declarative YAML/JSON policy file.
 type StaticPolicy struct {
 	DefaultEffect string                `yaml:"default_effect,omitempty" json:"defaultEffect,omitempty"`
@@ -135,14 +230,17 @@ type StaticPolicy struct {
 	RBAC          []RBACRule            `yaml:"rbac,omitempty" json:"rbac,omitempty"`
 	Tools         map[string]ToolRule   `yaml:"tools,omitempty" json:"tools,omitempty"`
 	Upstreams     []UpstreamConfig      `yaml:"upstreams,omitempty" json:"upstreams,omitempty"`
+	SideEffects   SideEffectPolicy      `yaml:"side_effects,omitempty" json:"sideEffects,omitempty"`
 }
 
 var (
-	_ PolicyEngine           = (*StaticPolicy)(nil)
-	_ RBACPolicyEngine       = (*StaticPolicy)(nil)
-	_ PrincipalAuthenticator = (*StaticPolicy)(nil)
-	_ SecretTokensProvider   = (*StaticPolicy)(nil)
-	_ UpstreamPolicyProvider = (*StaticPolicy)(nil)
+	_ PolicyEngine             = (*StaticPolicy)(nil)
+	_ RBACPolicyEngine         = (*StaticPolicy)(nil)
+	_ ExplicitPolicyEngine     = (*StaticPolicy)(nil)
+	_ PrincipalAuthenticator   = (*StaticPolicy)(nil)
+	_ SecretTokensProvider     = (*StaticPolicy)(nil)
+	_ UpstreamPolicyProvider   = (*StaticPolicy)(nil)
+	_ SideEffectPolicyProvider = (*StaticPolicy)(nil)
 )
 
 // NamespaceTool builds the canonical "<upstream>.<tool>" tool identifier exposed by Kepler Gateway.
@@ -253,6 +351,12 @@ func ParsePolicy(raw []byte) (*StaticPolicy, error) {
 		p.Upstreams[i] = norm
 	}
 
+	normSE, err := normalizeAndValidateSideEffectPolicy(p.SideEffects)
+	if err != nil {
+		return nil, fmt.Errorf("side_effects: %w", err)
+	}
+	p.SideEffects = normSE
+
 	return &p, nil
 }
 
@@ -315,9 +419,46 @@ func (p *StaticPolicy) ConfiguredUpstreams() []UpstreamConfig {
 	return out
 }
 
+// ConfiguredSideEffectPolicy returns a defensive copy of the declared SideEffectPolicy.
+func (p *StaticPolicy) ConfiguredSideEffectPolicy() SideEffectPolicy {
+	if p == nil {
+		return SideEffectPolicy{}
+	}
+	return p.SideEffects.Clone()
+}
+
 // EvaluateTool evaluates governance rules without caller identity context.
 func (p *StaticPolicy) EvaluateTool(toolName string) ToolDecision {
 	return p.Evaluate(Principal{}, toolName)
+}
+
+// EvaluateExplicit resolves only explicit RBAC or Tools rules, returning matched=false
+// when the tool would otherwise fall back to DefaultEffect.
+func (p *StaticPolicy) EvaluateExplicit(principal Principal, toolName string) (ToolDecision, bool) {
+	if p == nil {
+		return ToolDecision{}, false
+	}
+	tenant := strings.TrimSpace(principal.TenantID)
+	agent := strings.TrimSpace(principal.AgentID)
+	tool := strings.TrimSpace(toolName)
+
+	for _, rule := range p.RBAC {
+		if matchIdentityPattern(rule.TenantID, tenant) &&
+			matchIdentityPattern(rule.AgentID, agent) &&
+			matchToolPattern(rule.Tool, tool) {
+			return ToolDecision{Effect: rule.Effect, Reason: rule.Reason}, true
+		}
+	}
+
+	if rule, ok := p.Tools[tool]; ok {
+		return ToolDecision{Effect: rule.Effect, Reason: rule.Reason}, true
+	}
+	if upstream, _, ok := SplitNamespacedTool(tool); ok {
+		if rule, exists := p.Tools[upstream+".*"]; exists {
+			return ToolDecision{Effect: rule.Effect, Reason: rule.Reason}, true
+		}
+	}
+	return ToolDecision{}, false
 }
 
 // Evaluate resolves governance decision for (principal, toolName) in precedence order:
@@ -329,25 +470,8 @@ func (p *StaticPolicy) Evaluate(principal Principal, toolName string) ToolDecisi
 	if p == nil {
 		return ToolDecision{Effect: EffectAllow}
 	}
-	tenant := strings.TrimSpace(principal.TenantID)
-	agent := strings.TrimSpace(principal.AgentID)
-	tool := strings.TrimSpace(toolName)
-
-	for _, rule := range p.RBAC {
-		if matchIdentityPattern(rule.TenantID, tenant) &&
-			matchIdentityPattern(rule.AgentID, agent) &&
-			matchToolPattern(rule.Tool, tool) {
-			return ToolDecision{Effect: rule.Effect, Reason: rule.Reason}
-		}
-	}
-
-	if rule, ok := p.Tools[tool]; ok {
-		return ToolDecision{Effect: rule.Effect, Reason: rule.Reason}
-	}
-	if upstream, _, ok := SplitNamespacedTool(tool); ok {
-		if rule, exists := p.Tools[upstream+".*"]; exists {
-			return ToolDecision{Effect: rule.Effect, Reason: rule.Reason}
-		}
+	if dec, matched := p.EvaluateExplicit(principal, toolName); matched {
+		return dec
 	}
 	if p.DefaultEffect != "" {
 		return ToolDecision{Effect: p.DefaultEffect}
@@ -463,9 +587,88 @@ func isValidUpstreamName(name string) bool {
 
 func validateEffect(effect string) error {
 	switch effect {
-	case EffectAllow, EffectRequireApproval, EffectDeny:
+	case EffectAllow, EffectStage, EffectRequireApproval, EffectDeny:
 		return nil
 	default:
-		return fmt.Errorf("unsupported policy effect %q (expected allow, require_approval, or deny)", effect)
+		return fmt.Errorf("unsupported policy effect %q (expected allow, stage, require_approval, or deny)", effect)
 	}
+}
+
+func normalizeAndValidateSideEffectPolicy(s SideEffectPolicy) (SideEffectPolicy, error) {
+	cp := s.Clone()
+	cp.Mode = strings.ToLower(strings.TrimSpace(cp.Mode))
+	switch cp.Mode {
+	case "", SideEffectModeOff, SideEffectModeAuto, SideEffectModeEnforce:
+	default:
+		return SideEffectPolicy{}, fmt.Errorf("unsupported mode %q (expected off, auto, or enforce)", s.Mode)
+	}
+
+	cp.DefaultWriteEffect = strings.ToLower(strings.TrimSpace(cp.DefaultWriteEffect))
+	if cp.DefaultWriteEffect != "" {
+		if err := validateEffect(cp.DefaultWriteEffect); err != nil {
+			return SideEffectPolicy{}, fmt.Errorf("default_write_effect: %w", err)
+		}
+	}
+
+	for i, rule := range cp.HTTPRules {
+		rule.Effect = strings.ToLower(strings.TrimSpace(rule.Effect))
+		if err := validateEffect(rule.Effect); err != nil {
+			return SideEffectPolicy{}, fmt.Errorf("http_rules[%d]: %w", i, err)
+		}
+		rule.RiskLevel = strings.ToLower(strings.TrimSpace(rule.RiskLevel))
+		switch rule.RiskLevel {
+		case "", RiskLow, RiskMedium, RiskHigh:
+		default:
+			return SideEffectPolicy{}, fmt.Errorf("http_rules[%d]: unsupported risk_level %q (expected low, medium, or high)", i, rule.RiskLevel)
+		}
+		for j, m := range rule.Methods {
+			rule.Methods[j] = strings.ToUpper(strings.TrimSpace(m))
+		}
+		for j, d := range rule.Domains {
+			rule.Domains[j] = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+		}
+		cp.HTTPRules[i] = rule
+	}
+	return cp, nil
+}
+
+func matchHTTPMethods(patterns []string, method string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	for _, p := range patterns {
+		if p == "*" || p == method {
+			return true
+		}
+	}
+	return false
+}
+
+func matchDomains(patterns []string, host string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	for _, p := range patterns {
+		if MatchDomainPattern(p, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchDomainPattern matches a normalized lowercase hostname against an exact domain,
+// wildcard ("*"), or subdomain wildcard ("*.example.com").
+func MatchDomainPattern(pattern, host string) bool {
+	p := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(pattern)), ".")
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if p == "" || p == "*" {
+		return true
+	}
+	if h == "" {
+		return false
+	}
+	if suffix, ok := strings.CutPrefix(p, "*."); ok && suffix != "" {
+		return strings.HasSuffix(h, "."+suffix)
+	}
+	return h == p
 }

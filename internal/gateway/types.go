@@ -9,11 +9,14 @@ import (
 )
 
 var (
-	ErrToolNotFound          = errors.New("tool not found")
-	ErrToolAlreadyRegistered = errors.New("tool already registered")
-	ErrIdempotencyInProgress = errors.New("idempotent tool call is already in progress")
-	ErrIdempotencyStaleEpoch = errors.New("stale lease epoch for idempotent tool call")
-	ErrUnauthorized          = errors.New("unauthorized caller")
+	ErrToolNotFound            = errors.New("tool not found")
+	ErrToolAlreadyRegistered   = errors.New("tool already registered")
+	ErrIdempotencyInProgress   = errors.New("idempotent tool call is already in progress")
+	ErrIdempotencyStaleEpoch   = errors.New("stale lease epoch for idempotent tool call")
+	ErrUnauthorized            = errors.New("unauthorized caller")
+	ErrLedgerNotFound          = errors.New("side-effect ledger entry not found")
+	ErrInvalidLedgerTransition = errors.New("invalid side-effect ledger state transition")
+	ErrSideEffectDropped       = errors.New("side effect was dropped by reviewer")
 )
 
 const (
@@ -24,14 +27,28 @@ const (
 	DefaultIdempotencyReapInterval = 30 * time.Second
 )
 
+// ToolAnnotations mirrors standard MCP ToolAnnotations (2025-03-26).
+// Pointer booleans distinguish explicit declarations from omitted/unknown hints so
+// the Side-Effect Classifier can default conservatively on unannotated external tools.
+type ToolAnnotations struct {
+	ReadOnlyHint    *bool `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool `json:"openWorldHint,omitempty"`
+}
+
+// BoolPtr allocates a pointer to b (convenience helper for ToolAnnotations).
+func BoolPtr(b bool) *bool { return &b }
+
 // ToolMetadata describes an MCP tool exposed by the Gateway.
 type ToolMetadata struct {
-	Name            string          `json:"name"`
-	Description     string          `json:"description"`
-	InputSchema     json.RawMessage `json:"inputSchema"`
-	RequireApproval bool            `json:"requireApproval,omitempty"`
-	PolicyEffect    string          `json:"policyEffect,omitempty"`
-	PolicyReason    string          `json:"policyReason,omitempty"`
+	Name            string           `json:"name"`
+	Description     string           `json:"description"`
+	InputSchema     json.RawMessage  `json:"inputSchema"`
+	Annotations     *ToolAnnotations `json:"annotations,omitempty"`
+	RequireApproval bool             `json:"requireApproval,omitempty"`
+	PolicyEffect    string           `json:"policyEffect,omitempty"`
+	PolicyReason    string           `json:"policyReason,omitempty"`
 }
 
 // CallContext carries governance, identity, tracing, and idempotency context into tool handlers.

@@ -86,6 +86,7 @@ func RegisterCredentialProxyTool(gw *Gateway, opts CredentialProxyOptions) error
 		b.BaseURL = strings.TrimRight(b.BaseURL, "/")
 		byName[b.Name] = b
 		targetNames = append(targetNames, b.Name)
+		gw.RegisterProxyTargetDomain(b.Name, parsed.Hostname())
 		if b.Secret != "" {
 			gw.AddSecret(b.Secret)
 		}
@@ -120,9 +121,12 @@ func RegisterCredentialProxyTool(gw *Gateway, opts CredentialProxyOptions) error
 
 	return gw.Register(Tool{
 		Metadata: ToolMetadata{
-			Name:            "http_proxy",
-			Description:     "Send HTTP requests to controlled upstream services via MCP Gateway; business secrets are injected automatically by the gateway so the Agent never sees plaintext credentials.",
-			InputSchema:     schemaRaw,
+			Name:        "http_proxy",
+			Description: "Send HTTP requests to controlled upstream services via MCP Gateway; business secrets are injected automatically by the gateway so the Agent never sees plaintext credentials.",
+			InputSchema: schemaRaw,
+			Annotations: &ToolAnnotations{
+				OpenWorldHint: BoolPtr(true),
+			},
 			RequireApproval: opts.RequireApproval,
 		},
 		Handler: func(ctx context.Context, call CallContext, rawArgs json.RawMessage) (CallResult, error) {

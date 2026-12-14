@@ -383,3 +383,59 @@ principals:
 		})
 	}
 }
+
+func TestSideEffectPolicyRulesAndDomainMatching(t *testing.T) {
+	yamlText := `
+default_effect: allow
+side_effects:
+  mode: auto
+  default_write_effect: stage
+  read_only_passthrough: true
+  http_rules:
+    - methods: ["get", "head"]
+      domains: ["*"]
+      effect: allow
+    - methods: ["post", "delete"]
+      domains: ["api.github.com", "*.stripe.com"]
+      effect: stage
+      risk_level: high
+      reason: "Sensitive external write"
+tools:
+  github.create_release:
+    effect: stage
+    reason: "Releases require manual review"
+`
+	p, err := ParsePolicy([]byte(yamlText))
+	if err != nil {
+		t.Fatalf("ParsePolicy: %v", err)
+	}
+	se := p.ConfiguredSideEffectPolicy()
+	if se.EffectiveMode() != SideEffectModeAuto || se.EffectiveDefaultWriteEffect() != EffectStage || !se.EffectiveReadOnlyPassthrough() {
+		t.Fatalf("unexpected side effect policy: %+v", se)
+	}
+
+	if dec, ok := p.EvaluateExplicit(Principal{}, "github.create_release"); !ok || dec.Effect != EffectStage {
+		t.Fatalf("EvaluateExplicit(github.create_release) = (%+v, %v), want stage/true", dec, ok)
+	}
+	if _, ok := p.EvaluateExplicit(Principal{}, "unconfigured.tool"); ok {
+		t.Fatal("EvaluateExplicit(unconfigured.tool) expected matched=false")
+	}
+
+	if dec, _, matched := se.EvaluateHTTP("GET", "api.github.com"); !matched || dec.Effect != EffectAllow {
+		t.Fatalf("EvaluateHTTP(GET, api.github.com) = (%+v, %v)", dec, matched)
+	}
+	if dec, risk, matched := se.EvaluateHTTP("POST", "api.stripe.com"); !matched || dec.Effect != EffectStage || risk != RiskHigh {
+		t.Fatalf("EvaluateHTTP(POST, api.stripe.com) = (%+v, %q, %v)", dec, risk, matched)
+	}
+	if _, _, matched := se.EvaluateHTTP("POST", "evilstripe.com"); matched {
+		t.Fatal("*.stripe.com must NOT match evilstripe.com")
+	}
+
+	// Validation errors
+	if _, err := ParsePolicy([]byte(`side_effects: { mode: turbo }`)); err == nil || !strings.Contains(err.Error(), "unsupported mode") {
+		t.Fatalf("expected unsupported mode error, got %v", err)
+	}
+	if _, err := ParsePolicy([]byte(`side_effects: { http_rules: [{ effect: stage, risk_level: extreme }] }`)); err == nil || !strings.Contains(err.Error(), "unsupported risk_level") {
+		t.Fatalf("expected unsupported risk_level error, got %v", err)
+	}
+}

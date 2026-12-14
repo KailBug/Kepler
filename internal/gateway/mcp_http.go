@@ -145,15 +145,37 @@ func (g *Gateway) MCPHandler() http.Handler {
 					"description": t.Description,
 					"inputSchema": t.InputSchema,
 				}
-				if t.RequireApproval {
-					item["annotations"] = map[string]any{
-						"destructiveHint": true,
+				ann := map[string]any{}
+				if t.Annotations != nil {
+					if t.Annotations.ReadOnlyHint != nil {
+						ann["readOnlyHint"] = *t.Annotations.ReadOnlyHint
 					}
+					if t.Annotations.DestructiveHint != nil {
+						ann["destructiveHint"] = *t.Annotations.DestructiveHint
+					}
+					if t.Annotations.IdempotentHint != nil {
+						ann["idempotentHint"] = *t.Annotations.IdempotentHint
+					}
+					if t.Annotations.OpenWorldHint != nil {
+						ann["openWorldHint"] = *t.Annotations.OpenWorldHint
+					}
+				}
+				if t.RequireApproval {
+					ann["destructiveHint"] = true
 					meta := map[string]any{"requireApproval": true}
 					if t.PolicyReason != "" {
 						meta["approvalReason"] = t.PolicyReason
 					}
 					item["_meta"] = meta
+				} else if t.PolicyEffect == controlplane.EffectStage {
+					meta := map[string]any{"staging": true}
+					if t.PolicyReason != "" {
+						meta["stagingReason"] = t.PolicyReason
+					}
+					item["_meta"] = meta
+				}
+				if len(ann) > 0 {
+					item["annotations"] = ann
 				}
 				wireTools[i] = item
 			}
@@ -228,6 +250,8 @@ func (g *Gateway) MCPHandler() http.Handler {
 					writeRPCError(w, http.StatusConflict, req.ID, -32001, err.Error())
 				case errors.Is(err, ErrIdempotencyStaleEpoch):
 					writeRPCError(w, http.StatusConflict, req.ID, -32002, err.Error())
+				case errors.Is(err, ErrSideEffectDropped):
+					writeRPCError(w, http.StatusConflict, req.ID, -32004, err.Error())
 				default:
 					writeRPCError(w, http.StatusOK, req.ID, -32000, err.Error())
 				}

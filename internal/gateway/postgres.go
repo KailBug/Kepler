@@ -53,6 +53,7 @@ func (s *PostgresStore) Migrate(ctx context.Context) error {
 		{Version: "002_gateway", SQL: migrations.GatewaySQL},
 		{Version: "004_task_retry:gateway", SQL: migrations.TaskRetrySQL},
 		{Version: "006_rbac_audit", SQL: migrations.RBACAuditSQL},
+		{Version: "007_side_effect_ledger", SQL: migrations.SideEffectLedgerSQL},
 	})
 }
 
@@ -145,7 +146,8 @@ func (s *PostgresStore) beginIdempotencyOnce(ctx context.Context, call CallConte
 		return nil, false, err
 	}
 
-	if status == IdempotencyStatusCompleted {
+	normStatus := NormalizeLedgerStatus(status)
+	if normStatus == LedgerStatusCommitted || normStatus == LedgerStatusCompensated {
 		var cached CallResult
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &cached); err != nil {
@@ -153,6 +155,9 @@ func (s *PostgresStore) beginIdempotencyOnce(ctx context.Context, call CallConte
 			}
 		}
 		return &cached, false, nil
+	}
+	if normStatus == LedgerStatusDropped {
+		return nil, false, ErrSideEffectDropped
 	}
 
 	// Status is in_progress: distinguish "actively executing" (unexpired) vs "hanging" (expired).
@@ -188,8 +193,8 @@ func (s *PostgresStore) RenewIdempotency(ctx context.Context, key string, leaseE
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE tool_idempotency
 		SET lease_expires_at_ms = $1, updated_at_ms = $2
-		WHERE idempotency_key = $3 AND status = $4 AND lease_epoch = $5
-	`, expiresAt, now, key, IdempotencyStatusInProgress, leaseEpoch)
+		WHERE idempotency_key = $3 AND status IN ($4, $5) AND lease_epoch = $6
+	`, expiresAt, now, key, IdempotencyStatusInProgress, string(LedgerStatusExecuting), leaseEpoch)
 	if err != nil {
 		return false, err
 	}
@@ -202,11 +207,12 @@ func (s *PostgresStore) FinishIdempotency(ctx context.Context, key string, lease
 		return err
 	}
 	for attempt := 0; attempt < 3; attempt++ {
+		now := s.now().UnixMilli()
 		_, err = s.pool.Exec(ctx, `
 			UPDATE tool_idempotency
-			SET status = $1, result = $2, lease_expires_at_ms = 0, updated_at_ms = $3
-			WHERE idempotency_key = $4 AND status = $5 AND lease_epoch = $6
-		`, IdempotencyStatusCompleted, raw, s.now().UnixMilli(), key, IdempotencyStatusInProgress, leaseEpoch)
+			SET status = $1, result = $2, lease_expires_at_ms = 0, committed_at_ms = $3, updated_at_ms = $3
+			WHERE idempotency_key = $4 AND status IN ($5, $6) AND lease_epoch = $7
+		`, IdempotencyStatusCompleted, raw, now, key, IdempotencyStatusInProgress, string(LedgerStatusExecuting), leaseEpoch)
 		if err == nil || !isTransientPGConnError(err) || ctx.Err() != nil {
 			return err
 		}
@@ -216,22 +222,39 @@ func (s *PostgresStore) FinishIdempotency(ctx context.Context, key string, lease
 }
 
 func (s *PostgresStore) AbortIdempotency(ctx context.Context, key string, leaseEpoch int64) error {
+	now := s.now().UnixMilli()
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE tool_idempotency
+		SET status = $1, lease_expires_at_ms = 0, updated_at_ms = $2
+		WHERE idempotency_key = $3 AND status IN ($4, $5) AND lease_epoch = $6 AND staged_at_ms > 0
+	`, string(LedgerStatusApproved), now, key, IdempotencyStatusInProgress, string(LedgerStatusExecuting), leaseEpoch); err != nil {
+		return err
+	}
 	_, err := s.pool.Exec(ctx, `
-		DELETE FROM tool_idempotency WHERE idempotency_key = $1 AND status = $2 AND lease_epoch = $3
-	`, key, IdempotencyStatusInProgress, leaseEpoch)
+		DELETE FROM tool_idempotency
+		WHERE idempotency_key = $1 AND status IN ($2, $3) AND lease_epoch = $4 AND staged_at_ms = 0
+	`, key, IdempotencyStatusInProgress, string(LedgerStatusExecuting), leaseEpoch)
 	return err
 }
 
 func (s *PostgresStore) ReapExpiredIdempotency(ctx context.Context) (int64, error) {
 	now := s.now().UnixMilli()
-	tag, err := s.pool.Exec(ctx, `
-		DELETE FROM tool_idempotency
-		WHERE status = $1 AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= $2
-	`, IdempotencyStatusInProgress, now)
+	tag1, err := s.pool.Exec(ctx, `
+		UPDATE tool_idempotency
+		SET status = $1, lease_expires_at_ms = 0, updated_at_ms = $2
+		WHERE status IN ($3, $4) AND staged_at_ms > 0 AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= $2
+	`, string(LedgerStatusApproved), now, IdempotencyStatusInProgress, string(LedgerStatusExecuting))
 	if err != nil {
 		return 0, err
 	}
-	return tag.RowsAffected(), nil
+	tag2, err := s.pool.Exec(ctx, `
+		DELETE FROM tool_idempotency
+		WHERE status IN ($1, $2) AND staged_at_ms = 0 AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= $3
+	`, IdempotencyStatusInProgress, string(LedgerStatusExecuting), now)
+	if err != nil {
+		return tag1.RowsAffected(), err
+	}
+	return tag1.RowsAffected() + tag2.RowsAffected(), nil
 }
 
 func (s *PostgresStore) RecordAudit(ctx context.Context, entry AuditEntry) error {

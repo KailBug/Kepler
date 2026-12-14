@@ -9,8 +9,8 @@ import (
 
 func TestEmbeddedMigrations(t *testing.T) {
 	all := migrations.All()
-	if len(all) != 6 {
-		t.Fatalf("expected 6 migrations, got %d", len(all))
+	if len(all) != 7 {
+		t.Fatalf("expected 7 migrations, got %d", len(all))
 	}
 	for i, sql := range all {
 		if strings.TrimSpace(sql) == "" {
@@ -30,10 +30,15 @@ func TestEmbeddedMigrations(t *testing.T) {
 		!strings.Contains(migrations.RBACAuditSQL, "agent_id") {
 		t.Fatalf("RBACAuditSQL missing expected columns: %s", migrations.RBACAuditSQL)
 	}
+	if !strings.Contains(migrations.SideEffectLedgerSQL, "ledger_id") ||
+		!strings.Contains(migrations.SideEffectLedgerSQL, "staged_at_ms") ||
+		!strings.Contains(migrations.SideEffectLedgerSQL, "compensated_at_ms") {
+		t.Fatalf("SideEffectLedgerSQL missing expected columns: %s", migrations.SideEffectLedgerSQL)
+	}
 
 	sqliteAll := migrations.SQLiteAll()
-	if len(sqliteAll) != 3 {
-		t.Fatalf("expected 3 sqlite migrations, got %d", len(sqliteAll))
+	if len(sqliteAll) != 4 {
+		t.Fatalf("expected 4 sqlite migrations, got %d", len(sqliteAll))
 	}
 	for i, m := range sqliteAll {
 		if strings.TrimSpace(m.Version) == "" || strings.TrimSpace(m.SQL) == "" {

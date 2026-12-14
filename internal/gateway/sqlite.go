@@ -51,10 +51,11 @@ func (s *SQLiteStore) LeaseTTL() time.Duration {
 	return s.leaseTTL
 }
 
-// Migrate applies the embedded SQLite gateway schema idempotently via schema_migrations.
+// Migrate applies the embedded SQLite gateway schemas idempotently via schema_migrations.
 func (s *SQLiteStore) Migrate(ctx context.Context) error {
 	return migrations.ApplySQLite(ctx, s.db, []migrations.Migration{
 		{Version: "sqlite_002_gateway", SQL: migrations.SQLiteGatewaySQL},
+		{Version: "sqlite_004_side_effect_ledger", SQL: migrations.SQLiteSideEffectLedgerSQL},
 	})
 }
 
@@ -119,7 +120,8 @@ func (s *SQLiteStore) BeginIdempotency(ctx context.Context, call CallContext, to
 		return nil, false, err
 	}
 
-	if status == IdempotencyStatusCompleted {
+	normStatus := NormalizeLedgerStatus(status)
+	if normStatus == LedgerStatusCommitted || normStatus == LedgerStatusCompensated {
 		var cached CallResult
 		if raw.Valid && len(raw.String) > 0 {
 			if err := json.Unmarshal([]byte(raw.String), &cached); err != nil {
@@ -127,6 +129,9 @@ func (s *SQLiteStore) BeginIdempotency(ctx context.Context, call CallContext, to
 			}
 		}
 		return &cached, false, nil
+	}
+	if normStatus == LedgerStatusDropped {
+		return nil, false, ErrSideEffectDropped
 	}
 
 	// Status is in_progress: distinguish "actively executing" (unexpired) vs "hanging" (expired).
@@ -162,8 +167,8 @@ func (s *SQLiteStore) RenewIdempotency(ctx context.Context, key string, leaseEpo
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE tool_idempotency
 		SET lease_expires_at_ms = ?, updated_at_ms = ?
-		WHERE idempotency_key = ? AND status = ? AND lease_epoch = ?
-	`, expiresAt, now, key, IdempotencyStatusInProgress, leaseEpoch)
+		WHERE idempotency_key = ? AND status IN (?, ?) AND lease_epoch = ?
+	`, expiresAt, now, key, IdempotencyStatusInProgress, string(LedgerStatusExecuting), leaseEpoch)
 	if err != nil {
 		return false, err
 	}
@@ -179,31 +184,57 @@ func (s *SQLiteStore) FinishIdempotency(ctx context.Context, key string, leaseEp
 	if err != nil {
 		return err
 	}
+	now := s.now().UnixMilli()
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE tool_idempotency
-		SET status = ?, result = ?, lease_expires_at_ms = 0, updated_at_ms = ?
-		WHERE idempotency_key = ? AND status = ? AND lease_epoch = ?
-	`, IdempotencyStatusCompleted, string(raw), s.now().UnixMilli(), key, IdempotencyStatusInProgress, leaseEpoch)
+		SET status = ?, result = ?, lease_expires_at_ms = 0, committed_at_ms = ?, updated_at_ms = ?
+		WHERE idempotency_key = ? AND status IN (?, ?) AND lease_epoch = ?
+	`, IdempotencyStatusCompleted, string(raw), now, now, key, IdempotencyStatusInProgress, string(LedgerStatusExecuting), leaseEpoch)
 	return err
 }
 
 func (s *SQLiteStore) AbortIdempotency(ctx context.Context, key string, leaseEpoch int64) error {
+	now := s.now().UnixMilli()
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE tool_idempotency
+		SET status = ?, lease_expires_at_ms = 0, updated_at_ms = ?
+		WHERE idempotency_key = ? AND status IN (?, ?) AND lease_epoch = ? AND staged_at_ms > 0
+	`, string(LedgerStatusApproved), now, key, IdempotencyStatusInProgress, string(LedgerStatusExecuting), leaseEpoch); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `
-		DELETE FROM tool_idempotency WHERE idempotency_key = ? AND status = ? AND lease_epoch = ?
-	`, key, IdempotencyStatusInProgress, leaseEpoch)
+		DELETE FROM tool_idempotency
+		WHERE idempotency_key = ? AND status IN (?, ?) AND lease_epoch = ? AND staged_at_ms = 0
+	`, key, IdempotencyStatusInProgress, string(LedgerStatusExecuting), leaseEpoch)
 	return err
 }
 
 func (s *SQLiteStore) ReapExpiredIdempotency(ctx context.Context) (int64, error) {
 	now := s.now().UnixMilli()
-	res, err := s.db.ExecContext(ctx, `
-		DELETE FROM tool_idempotency
-		WHERE status = ? AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= ?
-	`, IdempotencyStatusInProgress, now)
+	res1, err := s.db.ExecContext(ctx, `
+		UPDATE tool_idempotency
+		SET status = ?, lease_expires_at_ms = 0, updated_at_ms = ?
+		WHERE status IN (?, ?) AND staged_at_ms > 0 AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= ?
+	`, string(LedgerStatusApproved), now, IdempotencyStatusInProgress, string(LedgerStatusExecuting), now)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	reverted, err := res1.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	res2, err := s.db.ExecContext(ctx, `
+		DELETE FROM tool_idempotency
+		WHERE status IN (?, ?) AND staged_at_ms = 0 AND lease_expires_at_ms > 0 AND lease_expires_at_ms <= ?
+	`, IdempotencyStatusInProgress, string(LedgerStatusExecuting), now)
+	if err != nil {
+		return reverted, err
+	}
+	deleted, err := res2.RowsAffected()
+	if err != nil {
+		return reverted, err
+	}
+	return reverted + deleted, nil
 }
 
 func (s *SQLiteStore) RecordAudit(ctx context.Context, entry AuditEntry) error {

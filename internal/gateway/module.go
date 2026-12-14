@@ -243,6 +243,7 @@ func (m *Module) Start(ctx context.Context) error {
 		m.opts.Mux.Handle("/mcp", gw.MCPHandler())
 		m.opts.Mux.Handle("GET /api/v1/tools", gw.ToolsHandler())
 		m.opts.Mux.Handle("GET /api/v1/audit", gw.AuditHandler())
+		gw.MountLedgerRoutes(m.opts.Mux)
 	}
 
 	m.gateway = gw

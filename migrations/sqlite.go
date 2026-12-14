@@ -23,12 +23,18 @@ var SQLiteGatewaySQL string
 //go:embed sqlite_003_workspace.sql
 var SQLiteWorkspaceSQL string
 
+// SQLiteSideEffectLedgerSQL upgrades SQLite tool_idempotency to the Side-Effect Staging Ledger schema.
+//
+//go:embed sqlite_004_side_effect_ledger.sql
+var SQLiteSideEffectLedgerSQL string
+
 // SQLiteAll returns all embedded SQLite migrations in execution order.
 func SQLiteAll() []Migration {
 	return []Migration{
 		{Version: "sqlite_001_runtime", SQL: SQLiteRuntimeSQL},
 		{Version: "sqlite_002_gateway", SQL: SQLiteGatewaySQL},
 		{Version: "sqlite_003_workspace", SQL: SQLiteWorkspaceSQL},
+		{Version: "sqlite_004_side_effect_ledger", SQL: SQLiteSideEffectLedgerSQL},
 	}
 }
 

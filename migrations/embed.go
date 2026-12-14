@@ -32,7 +32,12 @@ var WorkspaceSQL string
 //go:embed 006_rbac_audit.sql
 var RBACAuditSQL string
 
+// SideEffectLedgerSQL upgrades tool_idempotency to the full Side-Effect Staging Ledger schema.
+//
+//go:embed 007_side_effect_ledger.sql
+var SideEffectLedgerSQL string
+
 // All returns all embedded SQL migrations in execution order.
 func All() []string {
-	return []string{InitSQL, GatewaySQL, TraceSQL, TaskRetrySQL, WorkspaceSQL, RBACAuditSQL}
+	return []string{InitSQL, GatewaySQL, TraceSQL, TaskRetrySQL, WorkspaceSQL, RBACAuditSQL, SideEffectLedgerSQL}
 }

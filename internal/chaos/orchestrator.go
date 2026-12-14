@@ -613,8 +613,8 @@ func (o *Orchestrator) collectDBAudit(ctx context.Context, sessions []SessionOut
 	`, sessionIDs).Scan(&snap.EventSeqViolations)
 	_ = o.pgPool.QueryRow(ctx, `
 		SELECT
-			count(*) FILTER (WHERE status = 'in_progress'),
-			count(*) FILTER (WHERE status = 'completed')
+			count(*) FILTER (WHERE status IN ('in_progress', 'executing')),
+			count(*) FILTER (WHERE status IN ('completed', 'committed'))
 		FROM tool_idempotency
 		WHERE session_id = ANY($1)
 	`, sessionIDs).Scan(&snap.PendingIdempotencyLocks, &snap.CompletedIdempotency)

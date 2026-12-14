@@ -57,9 +57,14 @@ func NewPythonExecTool(provider sandbox.Provider, spec sandbox.Spec) Tool {
 func NewPythonExecToolWithOptions(opts PythonExecOptions) Tool {
 	return Tool{
 		Metadata: ToolMetadata{
-			Name:            "python_exec",
-			Description:     "Execute Python 3 code inside an isolated secure sandbox (no network, read-only root filesystem, isolated per-session tmpfs workspace, resource-limited), returning stdout, stderr, and exit code.",
-			InputSchema:     pythonExecSchema,
+			Name:        "python_exec",
+			Description: "Execute Python 3 code inside an isolated secure sandbox (no network, read-only root filesystem, isolated per-session tmpfs workspace, resource-limited), returning stdout, stderr, and exit code.",
+			InputSchema: pythonExecSchema,
+			Annotations: &ToolAnnotations{
+				ReadOnlyHint:    BoolPtr(false),
+				DestructiveHint: BoolPtr(false),
+				OpenWorldHint:   BoolPtr(false),
+			},
 			RequireApproval: false,
 		},
 		Handler: func(ctx context.Context, callCtx CallContext, rawArgs json.RawMessage) (CallResult, error) {

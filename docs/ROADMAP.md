@@ -40,10 +40,10 @@ Kepler 位于主流 Coding Agent（**Claude Code、Codex、DeepSeek Harness (DSH
 
 - [x] **嵌入式 SQLite 本地优先模式（Embedded SQLite Local Mode）**
   - 实现纯 Go（无 CGO、`modernc.org/sqlite`）嵌入式 SQLite 持久化驱动，全量覆盖 `internal/runtime/sqlite`（通过与 `memory` / `postgres` 相同的 `storetest` 契约验收套）、`internal/gateway`（幂等锁 + RBAC 审计）、`internal/workspace`（状态机契约套）与 `migrations/sqlite_*.sql`；默认零外部 DB 依赖单二进制 5 秒启动（`~/.kepler/kepler.db`，设置 `KEPLER_DATABASE_URL` 时自动兼容切换 PostgreSQL 16）。
-- [ ] **Side-Effect Ledger 完整事务状态机与读写分离拦截**
-  - 将 `tool_idempotency` 升级为全生命周期外部副作用账本状态机：
-    `staged -> approved -> executing -> committed / dropped / compensated`
-  - 建立只读放行（Read-Only Passthrough）与外部写操作拦截（External Write Interception）判定规则：综合利用 MCP 工具注解（`readOnlyHint` / `destructiveHint`）与 HTTP 方法/域名策略，只读查询零摩擦放行，不可逆外部写操作自动进入 `staged` 暂存态或按策略执行。
+- [x] **Side-Effect Ledger 完整事务状态机与读写分离拦截**
+  - 将 `tool_idempotency` 升级为全生命周期外部副作用账本状态机（`migrations/007_side_effect_ledger.sql` + `migrations/sqlite_004_side_effect_ledger.sql`，`Memory` / `SQLite` / `PostgreSQL` 三后端共用契约验收套）：
+    `staged -> approved -> executing -> committed / dropped / compensated`（含悬挂执行锁 Reaper 自动回退至 `approved`、并发单胜者租约栅栏与 `/api/v1/ledger/*` REST API）。
+  - 建立只读放行（Read-Only Passthrough）与外部写操作拦截（External Write Interception）判定引擎（`internal/gateway/classifier.go` + `controlplane.SideEffectPolicy`）：综合利用 MCP 工具注解（`readOnlyHint` / `destructiveHint` / `openWorldHint`）与 HTTP 方法/域名策略，只读查询与断网本地沙箱计算零摩擦放行，不可逆外部写操作默认保守进入 `staged` 暂存态，经审批准入后由 Exactly-Once 引擎提交并脱敏审计。
 - [ ] **`kepler review` 批量审批工作流（"Morning Commit"）**
   - 提供 `kepler review`（CLI/TUI 与 Console UI 双入口），允许开发者在 Coding Agent 自主运行（如过夜任务）后集中检视所有 `staged` 外部副作用（参数 diff、目标系统、风险等级），支持单条或批量 `approve / drop`，经 Exactly-Once 引擎安全提交。
 - [ ] **仓库角色显式化：迁移 `Kepler-Harness` 至 `examples/reference-worker`**

@@ -1,7 +1,24 @@
 # Example declarative tool governance policy for Kepler (loaded via KEPLER_POLICY_FILE)
-# Supported effects: allow | require_approval | deny
+# Supported effects: allow | stage | require_approval | deny
 
 default_effect: allow
+
+# Optional Side-Effect Staging Ledger configuration (Stage 2 / v0.3.0):
+#   mode: off (default) | auto | enforce
+#   read_only_passthrough: true  (GET/HEAD/OPTIONS and MCP readOnlyHint=true pass through without friction)
+# side_effects:
+#   mode: auto
+#   default_write_effect: stage
+#   read_only_passthrough: true
+#   http_rules:
+#     - methods: ["GET", "HEAD", "OPTIONS"]
+#       domains: ["*"]
+#       effect: allow
+#     - methods: ["POST", "PUT", "PATCH", "DELETE"]
+#       domains: ["api.github.com", "*.stripe.com"]
+#       effect: stage
+#       risk_level: high
+#       reason: "External API mutations require review before commit"
 
 # Optional caller authentication mode.
 # When require_auth is true, callers MUST supply a valid Authorization: Bearer <token>

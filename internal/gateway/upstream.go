@@ -166,13 +166,11 @@ func parseMCPToolsListResult(raw json.RawMessage) ([]ToolMetadata, string, error
 	}
 	var payload struct {
 		Tools []struct {
-			Name        string          `json:"name"`
-			Description string          `json:"description"`
-			InputSchema json.RawMessage `json:"inputSchema"`
-			Annotations struct {
-				DestructiveHint bool `json:"destructiveHint"`
-			} `json:"annotations"`
-			Meta struct {
+			Name        string           `json:"name"`
+			Description string           `json:"description"`
+			InputSchema json.RawMessage  `json:"inputSchema"`
+			Annotations *ToolAnnotations `json:"annotations,omitempty"`
+			Meta        struct {
 				RequireApproval bool   `json:"requireApproval"`
 				ApprovalReason  string `json:"approvalReason"`
 			} `json:"_meta"`
@@ -193,11 +191,13 @@ func parseMCPToolsListResult(raw json.RawMessage) ([]ToolMetadata, string, error
 		if len(schema) == 0 || string(schema) == "null" || !json.Valid(schema) {
 			schema = json.RawMessage(`{"type":"object","properties":{}}`)
 		}
+		destructive := item.Annotations != nil && item.Annotations.DestructiveHint != nil && *item.Annotations.DestructiveHint
 		out = append(out, ToolMetadata{
 			Name:            name,
 			Description:     item.Description,
 			InputSchema:     append(json.RawMessage(nil), schema...),
-			RequireApproval: item.Meta.RequireApproval || item.Annotations.DestructiveHint,
+			Annotations:     item.Annotations,
+			RequireApproval: item.Meta.RequireApproval || destructive,
 			PolicyReason:    item.Meta.ApprovalReason,
 		})
 	}
