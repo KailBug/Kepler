@@ -15,6 +15,10 @@ const (
 	defaultPoolMaxIdleAge     = 10 * time.Minute
 	defaultPoolReapInterval   = 30 * time.Second
 
+	StoreSQLite   = "sqlite"
+	StorePostgres = "postgres"
+	StoreMemory   = "memory"
+
 	NotifierLocal = "local"
 	NotifierPG    = "pg"
 	NotifierRedis = "redis"
@@ -24,7 +28,8 @@ const (
 type Config struct {
 	InstanceID              string
 	HTTPAddr                string
-	StoreBackend            string // "postgres" | "memory"
+	StoreBackend            string // "sqlite" | "postgres" | "memory"
+	SQLitePath              string // SQLite database file path or ":memory:" (used when StoreBackend == "sqlite")
 	NotifierBackend         string // "local" | "pg" | "redis"
 	DatabaseURL             string
 	LeaseTTL                time.Duration
@@ -57,10 +62,19 @@ func LoadFromEnv() Config {
 			instanceID = "keplerd-default"
 		}
 	}
+	storeBackend := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLER_STORE")))
+	if storeBackend == "" {
+		if strings.TrimSpace(os.Getenv("KEPLER_DATABASE_URL")) != "" {
+			storeBackend = StorePostgres
+		} else {
+			storeBackend = StoreSQLite
+		}
+	}
 	return Config{
 		InstanceID:              instanceID,
 		HTTPAddr:                envOrDefault("KEPLER_HTTP_ADDR", "127.0.0.1:8080"),
-		StoreBackend:            envOrDefault("KEPLER_STORE", "postgres"),
+		StoreBackend:            storeBackend,
+		SQLitePath:              envOrDefault("KEPLER_SQLITE_PATH", DefaultSQLitePath()),
 		NotifierBackend:         strings.ToLower(strings.TrimSpace(envOrDefault("KEPLER_NOTIFIER", NotifierLocal))),
 		DatabaseURL:             envOrDefault("KEPLER_DATABASE_URL", "postgres://kepler:kepler_dev_password@127.0.0.1:5432/kepler?sslmode=disable"),
 		LeaseTTL:                envDurationOrDefault("KEPLER_LEASE_TTL", defaultLeaseTTL),
@@ -82,6 +96,14 @@ func LoadFromEnv() Config {
 		WebDistDir:              envOrDefault("KEPLER_WEB_DIST", "web/dist"),
 		LogLevel:                envOrDefault("KEPLER_LOG_LEVEL", "info"),
 	}
+}
+
+// DefaultSQLitePath returns the default local-first SQLite file path (~/.kepler/kepler.db).
+func DefaultSQLitePath() string {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".kepler", "kepler.db")
+	}
+	return filepath.Join(os.TempDir(), "kepler", "kepler.db")
 }
 
 func envOrDefault(key, fallback string) string {
