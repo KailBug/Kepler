@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +24,8 @@ type ModuleOptions struct {
 	Mux                     *http.ServeMux
 	Logger                  *slog.Logger
 	InstanceID              string                    // keplerd node/instance identifier for container labels & orphan reaping
-	PoolProvider            func() *pgxpool.Pool      // optional shared PostgreSQL pool (nil -> memory store)
+	PoolProvider            func() *pgxpool.Pool      // optional shared PostgreSQL pool
+	SQLiteDBProvider        func() *sql.DB            // optional shared embedded SQLite database (nil -> memory if PoolProvider also nil)
 	Store                   Store                     // optional explicit Store override
 	Sandbox                 sandbox.Provider          // optional SandboxProvider override
 	Policy                  controlplane.PolicyEngine // optional explicit PolicyEngine override
@@ -81,18 +83,30 @@ func (m *Module) Start(ctx context.Context) error {
 	if m.opts.PoolProvider != nil {
 		pgPool = m.opts.PoolProvider()
 	}
+	var sqliteDB *sql.DB
+	if m.opts.SQLiteDBProvider != nil {
+		sqliteDB = m.opts.SQLiteDBProvider()
+	}
 
 	store := m.opts.Store
 	backend := "custom"
 	if store == nil {
-		if pgPool != nil {
+		switch {
+		case pgPool != nil:
 			pgStore := NewPostgresStore(pgPool).WithLeaseTTL(m.opts.IdempotencyTTL)
 			if err := pgStore.Migrate(ctx); err != nil {
 				return fmt.Errorf("migrate gateway postgres tables: %w", err)
 			}
 			store = pgStore
 			backend = "postgres"
-		} else {
+		case sqliteDB != nil:
+			sqliteStore := NewSQLiteStore(sqliteDB).WithLeaseTTL(m.opts.IdempotencyTTL)
+			if err := sqliteStore.Migrate(ctx); err != nil {
+				return fmt.Errorf("migrate gateway sqlite tables: %w", err)
+			}
+			store = sqliteStore
+			backend = "sqlite"
+		default:
 			store = NewMemoryStore().WithLeaseTTL(m.opts.IdempotencyTTL)
 			backend = "memory"
 		}
@@ -101,13 +115,20 @@ func (m *Module) Start(ctx context.Context) error {
 	wsMgr := m.opts.Workspaces
 	if wsMgr == nil && strings.TrimSpace(m.opts.WorkspaceRootDir) != "" {
 		var wsStore workspace.Store
-		if pgPool != nil {
+		switch {
+		case pgPool != nil:
 			pgWS := workspace.NewPostgresStore(pgPool)
 			if err := pgWS.Migrate(ctx); err != nil {
 				return fmt.Errorf("migrate workspace postgres table: %w", err)
 			}
 			wsStore = pgWS
-		} else {
+		case sqliteDB != nil:
+			sqliteWS := workspace.NewSQLiteStore(sqliteDB)
+			if err := sqliteWS.Migrate(ctx); err != nil {
+				return fmt.Errorf("migrate workspace sqlite table: %w", err)
+			}
+			wsStore = sqliteWS
+		default:
 			wsStore = workspace.NewMemoryStore()
 		}
 		var err error
