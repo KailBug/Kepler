@@ -15,8 +15,24 @@ type ledgerReviewRequest struct {
 	Execute  bool   `json:"execute,omitempty"`
 }
 
+type ledgerBatchRequest struct {
+	IDs      []string `json:"ids"`
+	Action   string   `json:"action"` // "approve" | "approve_and_execute" | "execute" | "drop" | "compensate"
+	Reviewer string   `json:"reviewer"`
+	Note     string   `json:"note"`
+}
+
+type ledgerBatchItemResult struct {
+	ID     string           `json:"id"`
+	OK     bool             `json:"ok"`
+	Entry  *SideEffectEntry `json:"entry,omitempty"`
+	Result *CallResult      `json:"result,omitempty"`
+	Error  string           `json:"error,omitempty"`
+}
+
 // MountLedgerRoutes registers the Side-Effect Ledger REST API onto mux:
 //   - GET  /api/v1/ledger
+//   - POST /api/v1/ledger/batch
 //   - GET  /api/v1/ledger/{id}
 //   - POST /api/v1/ledger/{id}/approve
 //   - POST /api/v1/ledger/{id}/execute
@@ -27,6 +43,7 @@ func (g *Gateway) MountLedgerRoutes(mux *http.ServeMux) {
 		return
 	}
 	mux.HandleFunc("GET /api/v1/ledger", g.handleListLedger)
+	mux.HandleFunc("POST /api/v1/ledger/batch", g.handleBatchLedger)
 	mux.HandleFunc("GET /api/v1/ledger/{id}", g.handleGetLedger)
 	mux.HandleFunc("POST /api/v1/ledger/{id}/approve", g.handleApproveLedger)
 	mux.HandleFunc("POST /api/v1/ledger/{id}/execute", g.handleExecuteLedger)
@@ -152,6 +169,97 @@ func (g *Gateway) handleCompensateLedger(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeLedgerJSON(w, http.StatusOK, map[string]any{"entry": entry})
+}
+
+func (g *Gateway) handleBatchLedger(w http.ResponseWriter, r *http.Request) {
+	var req ledgerBatchRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeLedgerError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "approve", "approve_and_execute", "execute", "drop", "compensate":
+	default:
+		writeLedgerError(w, http.StatusBadRequest, "bad_request", "unsupported batch action: "+req.Action)
+		return
+	}
+	if len(req.IDs) == 0 {
+		writeLedgerError(w, http.StatusBadRequest, "bad_request", "ids must be a non-empty array")
+		return
+	}
+
+	results := make([]ledgerBatchItemResult, 0, len(req.IDs))
+	succeeded := 0
+	failed := 0
+	for _, rawID := range req.IDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		item := ledgerBatchItemResult{ID: id}
+		switch action {
+		case "approve":
+			e, err := g.ApproveSideEffect(r.Context(), id, req.Reviewer, req.Note)
+			if err != nil {
+				item.Error = err.Error()
+			} else {
+				item.OK = true
+				item.Entry = &e
+			}
+		case "approve_and_execute":
+			e, err := g.ApproveSideEffect(r.Context(), id, req.Reviewer, req.Note)
+			if err != nil {
+				item.Error = err.Error()
+			} else {
+				committed, res, execErr := g.ExecuteSideEffect(r.Context(), e.ID, 0)
+				if execErr != nil {
+					item.Entry = &e
+					item.Error = execErr.Error()
+				} else {
+					item.OK = true
+					item.Entry = &committed
+					item.Result = &res
+				}
+			}
+		case "execute":
+			committed, res, err := g.ExecuteSideEffect(r.Context(), id, 0)
+			if err != nil {
+				item.Error = err.Error()
+			} else {
+				item.OK = true
+				item.Entry = &committed
+				item.Result = &res
+			}
+		case "drop":
+			e, err := g.DropSideEffect(r.Context(), id, req.Reviewer, req.Note)
+			if err != nil {
+				item.Error = err.Error()
+			} else {
+				item.OK = true
+				item.Entry = &e
+			}
+		case "compensate":
+			e, err := g.CompensateSideEffect(r.Context(), id, req.Reviewer, req.Note)
+			if err != nil {
+				item.Error = err.Error()
+			} else {
+				item.OK = true
+				item.Entry = &e
+			}
+		}
+		if item.OK {
+			succeeded++
+		} else {
+			failed++
+		}
+		results = append(results, item)
+	}
+	writeLedgerJSON(w, http.StatusOK, map[string]any{
+		"results":   results,
+		"succeeded": succeeded,
+		"failed":    failed,
+	})
 }
 
 func decodeOptionalJSON(r *http.Request, dst any) error {
